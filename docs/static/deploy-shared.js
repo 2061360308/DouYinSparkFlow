@@ -4,11 +4,15 @@
  */
 (function () {
   var REPO = '2061360308/DouYinSparkFlow';
-  var FALLBACK_VERSION = 'v3.3.1';
+  var FALLBACK_VERSION = 'release-v3.3.2';
   var version = FALLBACK_VERSION;
   var versionSettled = false;
   var versionIsFallback = false;
   var versionCallbacks = [];
+  /* 规范发布 tag：只有 release-v<数字> 参与版本判断，旧 v* 一律忽略 */
+  var RELEASE_TAG_RE = /^release-v(\d+(?:\.\d+)*)$/;
+  /* 解析出的三件发行物；null=尚未解析（回退到内置版本拼 URL） */
+  var releasePackages = null;
 
   /* 加速节点：格式为 https://<节点>/<原始链接>（与 github.akams.cn 一致） */
   var PROXIES = [
@@ -111,7 +115,7 @@
     notifyVersion();
   }
 
-  var API_PATH = '/repos/' + REPO + '/releases/latest';
+  var API_PATH = '/repos/' + REPO + '/releases?per_page=100';
   /* 直连失败时依次走加速节点代理 API（与 github.akams.cn 同思路） */
   var API_BASES = [
     'https://api.github.com',
@@ -119,6 +123,67 @@
     'https://gh-proxy.com/https://api.github.com',
     'https://ghfast.top/https://api.github.com'
   ];
+
+  function parseReleaseVersion(tag) {
+    var m = RELEASE_TAG_RE.exec(tag || '');
+    if (!m) return null;
+    return m[1].split('.').map(function (n) { return parseInt(n, 10); });
+  }
+
+  function compareVersion(a, b) {
+    var len = Math.max(a.length, b.length);
+    for (var i = 0; i < len; i++) {
+      var x = a[i] || 0;
+      var y = b[i] || 0;
+      if (x !== y) return x - y;
+    }
+    return 0;
+  }
+
+  function stripTag(tag) {
+    return String(tag || '').replace(/^release-v/, '');
+  }
+
+  /* 最新 release-v* 决定显示版本；每件资产从新到旧搜索，缺哪个就回填到更早的
+   * release-v*（例如最新版只出了 Windows 包，deb 会继续向前找）。 */
+  function resolveReleases(data) {
+    if (!Array.isArray(data)) return null;
+    var releases = data.filter(function (r) {
+      return r && !r.draft && r.tag_name && RELEASE_TAG_RE.test(r.tag_name);
+    });
+    releases.sort(function (a, b) {
+      return compareVersion(parseReleaseVersion(b.tag_name), parseReleaseVersion(a.tag_name));
+    });
+    if (!releases.length) return null;
+
+    var patterns = [
+      { os: 'windows', arch: 'amd64', re: /^DouyinSparkFlow-win-x64\.zip$/ },
+      { os: 'linux', arch: 'amd64', re: /^DouyinSparkFlow_(.+)_amd64\.deb$/ },
+      { os: 'linux', arch: 'arm64', re: /^DouyinSparkFlow_(.+)_arm64\.deb$/ }
+    ];
+
+    var packages = [];
+    patterns.forEach(function (p) {
+      for (var i = 0; i < releases.length; i++) {
+        var rel = releases[i];
+        var assets = rel.assets || [];
+        var asset = null;
+        for (var j = 0; j < assets.length; j++) {
+          if (p.re.test(assets[j].name)) { asset = assets[j]; break; }
+        }
+        if (!asset) continue;
+        packages.push({
+          name: asset.name,
+          url: 'https://github.com/' + REPO + '/releases/download/' + rel.tag_name + '/' + asset.name,
+          os: p.os,
+          arch: p.arch
+        });
+        break;
+      }
+    });
+
+    return { version: releases[0].tag_name, packages: packages };
+  }
 
   function fetchLatestVersion() {
     if (typeof fetch !== 'function') { setVersion(null); return; }
@@ -135,8 +200,13 @@
         .then(function (res) { return res.ok ? res.json() : null; })
         .then(function (data) {
           clearTimeout(timer);
-          if (data && data.tag_name) setVersion(data.tag_name);
-          else attempt();
+          var resolved = resolveReleases(data);
+          if (resolved) {
+            releasePackages = resolved.packages;
+            setVersion(resolved.version);
+          } else {
+            attempt();
+          }
         })
         .catch(function () {
           clearTimeout(timer);
@@ -514,7 +584,11 @@
   }
 
   function debName(arch) {
-    return 'DouyinSparkFlow_' + version.replace(/^v/, '') + '_' + arch + '.deb';
+    var list = basePackageList();
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].os === 'linux' && list[i].arch === arch) return list[i].name;
+    }
+    return 'DouyinSparkFlow_' + stripTag(version) + '_' + arch + '.deb';
   }
 
   function detectSystem() {
@@ -535,7 +609,8 @@
   }
 
   function basePackageList() {
-    var ver = version.replace(/^v/, '');
+    if (releasePackages !== null) return releasePackages.slice();
+    var ver = stripTag(version);
     var base = 'https://github.com/' + REPO + '/releases/download/' + version + '/';
     return [
       { name: 'DouyinSparkFlow-win-x64.zip', url: base + 'DouyinSparkFlow-win-x64.zip', os: 'windows', arch: 'amd64' },
@@ -571,14 +646,23 @@
   }
 
   function buildDebInstall() {
-    var v = version.replace(/^v/, '');
-    var lines = [
-      '# amd64（Intel / AMD）',
-      'sudo apt install ./DouyinSparkFlow_' + v + '_amd64.deb',
-      '',
-      '# arm64（ARM）',
-      'sudo apt install ./DouyinSparkFlow_' + v + '_arm64.deb'
-    ];
+    var list = basePackageList();
+    var amd = null;
+    var arm = null;
+    list.forEach(function (p) {
+      if (p.os === 'linux' && p.arch === 'amd64') amd = p.name;
+      if (p.os === 'linux' && p.arch === 'arm64') arm = p.name;
+    });
+    var lines = [];
+    if (amd) {
+      lines.push('# amd64（Intel / AMD）', 'sudo apt install ./' + amd, '');
+    }
+    if (arm) {
+      lines.push('# arm64（ARM）', 'sudo apt install ./' + arm);
+    }
+    if (!lines.length) {
+      return '<div class="dp-note">当前版本未找到 Linux deb 发行包。</div>';
+    }
     return '<pre><code class="language-bash">' + lines.join('\n') + '</code></pre>';
   }
 

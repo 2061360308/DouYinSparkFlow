@@ -1,8 +1,13 @@
-name: Build app (Windows + Linux deb)
+name: Build release (Windows + Linux deb + Docker)
 
-# 把本地可视化工具（app）打包成桌面发行物并发布到 Release：
+# 统一发布流水线：同一次运行内产出三种平台发行物。
 #   - Windows x64：PyInstaller onedir → DouyinSparkFlow-win-x64.zip
 #   - Linux amd64 / arm64：PyInstaller onedir → tools/packaging/linux/build-deb.sh 打成 .deb
+#   - Docker：buildx 构建并推送 GHCR（版本 tag + latest + sha）
+#
+# 发布 tag 统一为 release-v<VERSION>（如 release-v3.3.2）。push main 时若该 tag
+# 不存在且版本不低于现有最高 release-v*，自动创建 tag 并在本次运行内构建；
+# 手动触发可覆盖版本号，tag 已存在则只重建并覆盖资产（说明不重复生成）。
 #
 # Windows 发布包解开后的结构（exe 与两个"本地分发物"同级 —— app/paths.py 正是按
 # 「程序目录 / resource_dir」去找它们的，所以用户解压即用）：
@@ -28,22 +33,25 @@ name: Build app (Windows + Linux deb)
 
 on:
   push:
+    branches:
+      - main
     tags:
-      - 'v*'
+      - 'release-v*'
   workflow_dispatch:
     inputs:
-      tag:
-        description: '发布用的 tag（留空则用 v<仓库 VERSION>）'
+      version:
+        description: '可选版本号（如 3.3.2；留空则读取 VERSION）'
         required: false
         default: ''
 
 permissions:
   contents: read
 
-# 同一 tag 重复触发时取消旧运行，避免两个运行同时往同一个 Release 传文件
+# 发布串行执行、不取消旧运行：一次无版本变化的 push 不应中断正在进行的构建。
+# 重复触发靠幂等建 Release + gh release upload --clobber 保证安全。
 concurrency:
-  group: build-app-${{ github.event.inputs.tag || github.ref_name }}
-  cancel-in-progress: true
+  group: build-app-release
+  cancel-in-progress: false
 
 env:
   # 与 Dockerfile 里的 CLOAK_CHROMIUM_VERSION 保持一致，别各改各的
@@ -53,6 +61,8 @@ env:
   GOST_VERSION: 3.3.0
   # PyInstaller 产物名：exe 与目录同名
   APP_NAME: DouyinSparkFlow
+  # Docker 镜像地址（与 build-docker job 共用）
+  GHCR_IMAGE: ghcr.io/${{ github.repository_owner }}/douyinsparkflow
   # cloakbrowser 若不在公开 PyPI，可在仓库 Secrets 里配 PIP_INDEX_URL / PIP_EXTRA_INDEX_URL
   # （pip 会自己读这两个环境变量，这里不用显式映射）
 
@@ -60,6 +70,8 @@ jobs:
   # 前端只构建一次，Windows / Linux 各矩阵 job 共用（Vite singlefile 产物与平台无关）
   build-frontend:
     name: Build frontend (Vite)
+    needs: release-meta
+    if: ${{ needs.release-meta.outputs.should_build == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: 检出代码
@@ -91,26 +103,29 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      should_build: ${{ steps.meta.outputs.should_build }}
+      create: ${{ steps.meta.outputs.create }}
+      is_latest: ${{ steps.meta.outputs.is_latest }}
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
 
-      - name: 计算发布 tag
+      - name: 解析发布元数据（tag / 是否构建 / 是否建 tag）
         id: meta
         env:
-          INPUT_TAG: ${{ github.event.inputs.tag }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: python3 scripts/release_tag.py >> "$GITHUB_OUTPUT"
 
-      - name: 预建 Release（幂等，只建一次）
+      - name: 预建 Release（幂等，说明只生成一次）
+        if: ${{ steps.meta.outputs.should_build == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG 已存在"
-          elif git rev-parse -q --verify "refs/tags/$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "$TAG" --generate-notes
+            echo "Release $TAG 已存在：保留说明，后续仅覆盖资产"
           else
             gh release create "$TAG" --title "$TAG" --generate-notes --target "$GITHUB_SHA"
           fi
@@ -120,6 +135,7 @@ jobs:
     permissions:
       contents: write
     needs: [build-frontend, release-meta]
+    if: ${{ needs.release-meta.outputs.should_build == 'true' }}
     runs-on: windows-latest
 
     steps:
@@ -231,6 +247,7 @@ jobs:
       contents: write
     # 与 Windows job 并行；Release 已由 release-meta 建好，这里只传文件
     needs: [build-frontend, release-meta]
+    if: ${{ needs.release-meta.outputs.should_build == 'true' }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -331,7 +348,7 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x tools/packaging/linux/build-deb.sh
-          ver="$(cat VERSION)"
+          ver="${{ needs.release-meta.outputs.version }}"
           out="${APP_NAME}_${ver}_${{ matrix.arch }}.deb"
           tools/packaging/linux/build-deb.sh \
             "${{ matrix.arch }}" \
@@ -363,3 +380,69 @@ jobs:
           TAG: ${{ needs.release-meta.outputs.tag }}
           RELEASE_ASSET: ${{ steps.deb.outputs.file }}
         run: gh release upload "$TAG" "$RELEASE_ASSET" --clobber
+
+  # 与 Windows / Linux 并列的第三种平台：构建任务镜像并推送 GHCR。
+  # 源码是 COPY . /app 全量打进镜像，且 .dockerignore 已排除 app/web/dist，
+  # 因此不依赖 build-frontend。
+  build-docker:
+    name: Build Docker (GHCR)
+    permissions:
+      contents: read
+      packages: write
+    needs: release-meta
+    if: ${{ needs.release-meta.outputs.should_build == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 初始化 buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: 登录 GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 计算 GHCR 镜像 tag
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.GHCR_IMAGE }}
+          tags: |
+            type=raw,value=${{ needs.release-meta.outputs.tag }}
+            type=raw,value=${{ needs.release-meta.outputs.version }}
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable=${{ needs.release-meta.outputs.is_latest }}
+
+      - name: 构建并推送到 GHCR
+        env:
+          GHCR_TAGS: ${{ steps.meta.outputs.tags }}
+          IMAGE_VERSION: ${{ needs.release-meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          # metadata-action 输出是换行分隔的多行 tag → 合并成 CSV 列表
+          TAGS="$(printf '%s\n' "$GHCR_TAGS" | sed '/^$/d' | paste -sd, -)"
+          echo "==> GHCR 推送目标: ${TAGS}"
+          # buildx 的 name 是 --output 里的 CSV 字段，多 tag 必须对完整 name 加引号，
+          # 否则逗号会被解析成 KV 分隔符直接报错
+          OUTPUT="type=image,\"name=${TAGS}\",push=true,oci-mediatypes=false"
+
+          # --provenance=false --sbom=false: 禁止 buildx 默认附加的 SLSA attestation
+          #   （会生成 unknown/unknown 平台的 OCI index，曾导致 latest 异常）
+          # --output ...,oci-mediatypes=false: 强制导出 docker schema2 manifest。
+          # --cache-to mode=min: 只缓存最终镜像的层，避免 10GB 配额被中间层撑爆。
+          docker buildx build --provenance=false --sbom=false \
+            -f Dockerfile \
+            --build-arg IMAGE_VERSION="$IMAGE_VERSION" \
+            --cache-from type=gha \
+            --cache-to type=gha,mode=min \
+            --metadata-file /tmp/build-meta.json \
+            --output "$OUTPUT" \
+            .
+
+          DIGEST="$(jq -r '."containerimage.digest"' /tmp/build-meta.json)"
+          echo "==> GHCR 已推送: ${GHCR_IMAGE}@${DIGEST}"
