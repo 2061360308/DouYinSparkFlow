@@ -442,9 +442,9 @@ jobs:
             --output "type=image,name=${INTERMEDIATE},push=true,oci-mediatypes=false" \
             .
 
-  # 合并两个单架构镜像为多架构 manifest list，并清理中间 tag。
-  # regctl tag delete 只删除 tag，不删除被 index 引用的 manifest，
-  # 因此不会破坏多架构镜像。
+  # 合并两个单架构镜像为多架构 manifest list。
+  # 中间 tag（TAG-amd64 / TAG-arm64）保留：GHCR 不支持 manifest/tag 删除，
+  # 且它们本就是 index 引用的子 manifest，删除会破坏多架构镜像。
   build-docker-merge:
     name: Merge Docker (multi-arch)
     permissions:
@@ -459,16 +459,6 @@ jobs:
 
       - name: 登录 GitHub Container Registry
         uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: 安装 regctl
-        uses: regclient/actions/regctl-installer@main
-
-      - name: regctl 登录 GHCR
-        uses: regclient/actions/regctl-login@main
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -496,14 +486,3 @@ jobs:
           fi
           docker buildx imagetools create "${args[@]}" "$src_amd" "$src_arm"
           docker buildx imagetools inspect "${GHCR_IMAGE}:${TAG}"
-
-      - name: 删除中间单架构 tag（保留被 index 引用的 manifest）
-        env:
-          TAG: ${{ needs.release-meta.outputs.tag }}
-        run: |
-          set -euo pipefail
-          for arch in amd64 arm64; do
-            ref="${GHCR_IMAGE}:${TAG}-${arch}"
-            echo "==> 删除中间 tag ${ref}"
-            regctl tag delete --ignore-missing "$ref"
-          done
