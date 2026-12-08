@@ -43,7 +43,7 @@ from app.browser.tunnel import GostTunnel
 
 # 主程序的会话扫描 / 登录态判定实现 —— 「抖音页面怎么点、怎么滚」全项目只有这一份。
 # 顶层导入依赖「仓库根在 sys.path[0] 上」，由仓库根的入口 main.py app 保证；
-# 打包时 PyInstaller 会顺着这个 import 把它一起收进包（见 build-app.yml）。
+# 打包时 PyInstaller 会顺着这个 import 把它一起收进包（见 publish.yml）。
 import core.douyin_im as douyin_im
 
 # 与 core.douyin_im.CHAT_URL 同一份，别再各写一个字符串

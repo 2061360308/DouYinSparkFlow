@@ -5,6 +5,7 @@
 #   docker compose up -d --build      # 构建并启动两个容器
 #   docker compose logs -f            # 看日志
 #   docker compose down               # 停止
+# 相关文档在项目目录 docs/deploy/docker.md
 
 services:
   # ===========================================================================
@@ -32,8 +33,6 @@ services:
   # ===========================================================================
   gost:
     image: crpi-yagm0mg4gyj902wq.cn-hangzhou.personal.cr.aliyuncs.com/oilu/gost:latest
-    # 国内拉 ACR 需要先登录：docker login crpi-yagm0mg4gyj902wq.cn-hangzhou.personal.cr.aliyuncs.com
-    # 不想用 ACR 也可以换成官方镜像 gogost/gost:latest（但要能访问 Docker Hub）
     container_name: douyin-spark-gost
     restart: unless-stopped
     command:

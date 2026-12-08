@@ -4,7 +4,7 @@
  */
 (function () {
   var REPO = '2061360308/DouYinSparkFlow';
-  var FALLBACK_VERSION = 'release-v3.3.2';
+  var FALLBACK_VERSION = 'release-v3.3.3';
   var version = FALLBACK_VERSION;
   var versionSettled = false;
   var versionIsFallback = false;

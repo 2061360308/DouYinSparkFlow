@@ -3,7 +3,7 @@ name: Build release (Windows + Linux deb + Docker)
 # 统一发布流水线：同一次运行内产出三种平台发行物。
 #   - Windows x64：PyInstaller onedir → DouyinSparkFlow-win-x64.zip
 #   - Linux amd64 / arm64：PyInstaller onedir → tools/packaging/linux/build-deb.sh 打成 .deb
-#   - Docker：buildx 构建并推送 GHCR（版本 tag + latest + sha）
+#   - Docker：amd64 / arm64 原生 runner 分别构建，合并为多架构 manifest list 推送 GHCR
 #
 # 发布 tag 统一为 release-v<VERSION>（如 release-v3.3.2）。push main 时若该 tag
 # 不存在且版本不低于现有最高 release-v*，自动创建 tag 并在本次运行内构建；
@@ -50,7 +50,7 @@ permissions:
 # 发布串行执行、不取消旧运行：一次无版本变化的 push 不应中断正在进行的构建。
 # 重复触发靠幂等建 Release + gh release upload --clobber 保证安全。
 concurrency:
-  group: build-app-release
+  group: publish-release
   cancel-in-progress: false
 
 env:
@@ -61,7 +61,7 @@ env:
   GOST_VERSION: 3.3.0
   # PyInstaller 产物名：exe 与目录同名
   APP_NAME: DouyinSparkFlow
-  # Docker 镜像地址（与 build-docker job 共用）
+  # Docker 镜像地址（与 build-docker-arch / build-docker-merge 共用）
   GHCR_IMAGE: ghcr.io/${{ github.repository_owner }}/douyinsparkflow
   # cloakbrowser 若不在公开 PyPI，可在仓库 Secrets 里配 PIP_INDEX_URL / PIP_EXTRA_INDEX_URL
   # （pip 会自己读这两个环境变量，这里不用显式映射）
@@ -381,18 +381,30 @@ jobs:
           RELEASE_ASSET: ${{ steps.deb.outputs.file }}
         run: gh release upload "$TAG" "$RELEASE_ASSET" --clobber
 
-  # 与 Windows / Linux 并列的第三种平台：构建任务镜像并推送 GHCR。
+  # 与 Windows / Linux 并列的第三种平台：在对应架构的原生 runner 上分别构建
+  # 单架构镜像并推中间 tag，再由 build-docker-merge 合并成 manifest list。
+  # arm64 走原生 ubuntu-24.04-arm，避免 QEMU 拖慢构建。
   # 源码是 COPY . /app 全量打进镜像，且 .dockerignore 已排除 app/web/dist，
   # 因此不依赖 build-frontend。
-  build-docker:
-    name: Build Docker (GHCR)
+  build-docker-arch:
+    name: Build Docker (${{ matrix.arch }})
     permissions:
       contents: read
       packages: write
     needs: release-meta
     if: ${{ needs.release-meta.outputs.should_build == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+            platform: linux/amd64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            platform: linux/arm64
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
@@ -407,42 +419,91 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: 计算 GHCR 镜像 tag
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.GHCR_IMAGE }}
-          tags: |
-            type=raw,value=${{ needs.release-meta.outputs.tag }}
-            type=raw,value=${{ needs.release-meta.outputs.version }}
-            type=sha,prefix=sha-
-            type=raw,value=latest,enable=${{ needs.release-meta.outputs.is_latest }}
-
-      - name: 构建并推送到 GHCR
+      - name: 构建并推送单架构中间镜像
         env:
-          GHCR_TAGS: ${{ steps.meta.outputs.tags }}
           IMAGE_VERSION: ${{ needs.release-meta.outputs.version }}
+          TAG: ${{ needs.release-meta.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
+          PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
-          # metadata-action 输出是换行分隔的多行 tag → 合并成 CSV 列表
-          TAGS="$(printf '%s\n' "$GHCR_TAGS" | sed '/^$/d' | paste -sd, -)"
-          echo "==> GHCR 推送目标: ${TAGS}"
-          # buildx 的 name 是 --output 里的 CSV 字段，多 tag 必须对完整 name 加引号，
-          # 否则逗号会被解析成 KV 分隔符直接报错
-          OUTPUT="type=image,\"name=${TAGS}\",push=true,oci-mediatypes=false"
-
-          # --provenance=false --sbom=false: 禁止 buildx 默认附加的 SLSA attestation
-          #   （会生成 unknown/unknown 平台的 OCI index，曾导致 latest 异常）
-          # --output ...,oci-mediatypes=false: 强制导出 docker schema2 manifest。
-          # --cache-to mode=min: 只缓存最终镜像的层，避免 10GB 配额被中间层撑爆。
+          INTERMEDIATE="${GHCR_IMAGE}:${TAG}-${ARCH}"
+          echo "==> 构建平台 ${PLATFORM} -> ${INTERMEDIATE}"
+          # --provenance=false --sbom=false: 禁止 buildx 附加 SLSA attestation
+          #   （会生成 unknown/unknown 平台的 OCI index，污染多架构合并）
+          # --output ...,oci-mediatypes=false: 导出 docker schema2 manifest。
+          # --cache-to mode=min: 只缓存最终镜像的层，避免 10GB 配额被撑爆。
           docker buildx build --provenance=false --sbom=false \
+            --platform "$PLATFORM" \
             -f Dockerfile \
             --build-arg IMAGE_VERSION="$IMAGE_VERSION" \
-            --cache-from type=gha \
-            --cache-to type=gha,mode=min \
-            --metadata-file /tmp/build-meta.json \
-            --output "$OUTPUT" \
+            --cache-from type=gha,scope=docker-${ARCH} \
+            --cache-to type=gha,mode=min,scope=docker-${ARCH} \
+            --output "type=image,name=${INTERMEDIATE},push=true,oci-mediatypes=false" \
             .
 
-          DIGEST="$(jq -r '."containerimage.digest"' /tmp/build-meta.json)"
-          echo "==> GHCR 已推送: ${GHCR_IMAGE}@${DIGEST}"
+  # 合并两个单架构镜像为多架构 manifest list，并清理中间 tag。
+  # regctl tag delete 只删除 tag，不删除被 index 引用的 manifest，
+  # 因此不会破坏多架构镜像。
+  build-docker-merge:
+    name: Merge Docker (multi-arch)
+    permissions:
+      contents: read
+      packages: write
+    needs: [release-meta, build-docker-arch]
+    if: ${{ needs.release-meta.outputs.should_build == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: 初始化 buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: 登录 GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 安装 regctl
+        uses: regclient/actions/regctl-installer@main
+
+      - name: regctl 登录 GHCR
+        uses: regclient/actions/regctl-login@main
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 合并多架构 manifest list
+        env:
+          TAG: ${{ needs.release-meta.outputs.tag }}
+          VERSION: ${{ needs.release-meta.outputs.version }}
+          IS_LATEST: ${{ needs.release-meta.outputs.is_latest }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          short="$(printf '%s' "$SHA" | cut -c1-7)"
+          src_amd="${GHCR_IMAGE}:${TAG}-amd64"
+          src_arm="${GHCR_IMAGE}:${TAG}-arm64"
+          echo "==> 合并: ${src_amd} + ${src_arm}"
+          args=(
+            -t "${GHCR_IMAGE}:${TAG}"
+            -t "${GHCR_IMAGE}:${VERSION}"
+            -t "${GHCR_IMAGE}:sha-${short}"
+          )
+          if [ "${IS_LATEST}" = "true" ]; then
+            args+=(-t "${GHCR_IMAGE}:latest")
+          fi
+          docker buildx imagetools create "${args[@]}" "$src_amd" "$src_arm"
+          docker buildx imagetools inspect "${GHCR_IMAGE}:${TAG}"
+
+      - name: 删除中间单架构 tag（保留被 index 引用的 manifest）
+        env:
+          TAG: ${{ needs.release-meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            ref="${GHCR_IMAGE}:${TAG}-${arch}"
+            echo "==> 删除中间 tag ${ref}"
+            regctl tag delete --ignore-missing "$ref"
+          done

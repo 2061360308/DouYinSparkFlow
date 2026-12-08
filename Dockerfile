@@ -14,6 +14,9 @@ LABEL org.opencontainers.image.title="cloakbrowser-serverless" \
 ARG CLOAK_CHROMIUM_VERSION=146.0.7680.177.5
 # 官方 release asset 的 sha256(构建期校验, 防下载被篡改)
 ARG CLOAK_BINARY_SHA256=4a12bcde95fa1bb1beef2b41ab5e5c27c36be78e3be3d0dac8c64d705216670e
+# arm64 用 .3 这个 release(.5 没有 linux-arm64 资产)
+ARG CLOAK_CHROMIUM_VERSION_ARM64=146.0.7680.177.3
+ARG CLOAK_BINARY_SHA256_ARM64=8b71ce53b4fd131327331a31fba3835d71882d19bfaabde78dd0f5390bd16f45
 # Chromium 下载源(逐个 fallback, 直到成功):
 #   1. CLOAK_DOWNLOAD_URL    完整自定义 URL(自建内网/OSS 镜像最优先)
 #   2. CLOAK_DOWNLOAD_MIRRORS  GitHub 加速镜像前缀列表(空格分隔), 依次拼在官方
@@ -107,10 +110,23 @@ RUN set -eux; \
 
 # ---- 3. 下载免费版 stealth Chromium(GitHub Release, 构建期预置进镜像) ------
 # 运行时不再联网; 解压后二进制固定在 /opt/cloakbrowser/chrome
+# 目标架构由 buildx 的 TARGETARCH 决定；ACR 个人版普通 amd64 构建时可能为空，
+# 按 amd64 处理，保持与旧行为一致(x64 tag/资产/sha 均不变)。
 # 下载源依次尝试: 自定义 URL -> 加速镜像 -> 官方直链, 全部失败才报错退出
+ARG TARGETARCH
 RUN set -eux; \
-    tag="chromium-v${CLOAK_CHROMIUM_VERSION}"; \
-    path="CloakHQ/CloakBrowser/releases/download/${tag}/cloakbrowser-linux-x64.tar.gz"; \
+    arch="${TARGETARCH:-amd64}"; \
+    if [ "$arch" = "arm64" ]; then \
+      cloak_tag="chromium-v${CLOAK_CHROMIUM_VERSION_ARM64}"; \
+      cloak_asset="cloakbrowser-linux-arm64.tar.gz"; \
+      cloak_sha="${CLOAK_BINARY_SHA256_ARM64}"; \
+    else \
+      cloak_tag="chromium-v${CLOAK_CHROMIUM_VERSION}"; \
+      cloak_asset="cloakbrowser-linux-x64.tar.gz"; \
+      cloak_sha="${CLOAK_BINARY_SHA256}"; \
+    fi; \
+    echo "==> 构建架构: ${arch}, CloakBrowser: ${cloak_tag}/${cloak_asset}"; \
+    path="CloakHQ/CloakBrowser/releases/download/${cloak_tag}/${cloak_asset}"; \
     github_url="https://github.com/${path}"; \
     urls=""; \
     if [ -n "${CLOAK_DOWNLOAD_URL}" ]; then urls="${CLOAK_DOWNLOAD_URL}"; fi; \
@@ -123,14 +139,14 @@ RUN set -eux; \
       echo "==> 尝试下载: ${u}"; \
       if curl -fL --connect-timeout 15 --max-time "${CLOAK_DOWNLOAD_TIMEOUT}" \
            --retry 2 --retry-delay 2 -o /tmp/cb.tar.gz "${u}" \
-         && echo "${CLOAK_BINARY_SHA256}  /tmp/cb.tar.gz" | sha256sum -c - >/dev/null 2>&1; then \
+         && echo "${cloak_sha}  /tmp/cb.tar.gz" | sha256sum -c - >/dev/null 2>&1; then \
         echo "==> 下载成功且 sha256 校验通过: ${u}"; ok=1; break; \
       else \
         echo "==> 该源失败(下载错误或校验不符), 换下一个源..."; \
       fi; \
     done; \
     [ "${ok}" = "1" ] || { echo "所有下载源均失败, 请换 CLOAK_DOWNLOAD_URL/MIRRORS" >&2; exit 1; }; \
-    echo "${CLOAK_BINARY_SHA256}  /tmp/cb.tar.gz" | sha256sum -c -; \
+    echo "${cloak_sha}  /tmp/cb.tar.gz" | sha256sum -c -; \
     mkdir -p /tmp/cb_extract /opt/cloakbrowser; \
     # 必须先解压再删除, 否则 tar 找不到文件(exit 2)
     tar -xzf /tmp/cb.tar.gz -C /tmp/cb_extract; \
