@@ -21,6 +21,7 @@ har_logs/
 
 # 桌面端本地数据（配置目录、对照表、本地设置、调度元数据、窗口状态）
 app/profiles/
+app/media_cache/
 app/profiles.json
 app/local.json
 app/window.json

@@ -14,6 +14,7 @@ har_logs/
 
 # 账户登录态的浏览器配置目录：体积大且含敏感登录信息，绝不入库
 app/profiles/
+app/media_cache/
 
 # 抖音号 -> 配置目录 对照表（含昵称 / uid 等账号信息），不入库
 app/profiles.json
