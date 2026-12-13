@@ -62,7 +62,7 @@
             </el-select>
             <div style="display: flex; gap: 8px; margin-top: 8px">
               <button class="mini-btn" :disabled="running || !exportFriends[index]" @click="startExport(account, index)">导出 TXT + JSON</button>
-              <button class="mini-btn" @click="openExports">打开导出目录</button>
+              <button v-if="!IS_WEB" class="mini-btn" @click="openExports">打开导出目录</button>
             </div>
             <p class="field-hint">自动向上加载文字消息。图片、视频、语音不导出；结果会注明实际时间范围，无法保证全部历史。打开会话可能改变未读状态。</p>
           </div>
@@ -81,30 +81,22 @@
         </div>
       </div>
     </template>
-
-    <BrowserSession
-      v-if="activeSession"
-      :session="activeSession"
-      @saved-login="onSavedLogin"
-      @conversations-saved="onConversationsSaved"
-      @close="activeSession = null; running = false"
-    />
   </div>
 </template>
 
 <script setup>
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { py } from '../api'
-import BrowserSession from './BrowserSession.vue'
+import { sessionStore, setActiveSession } from '../sessionStore'
+import { IS_WEB } from '../platform'
 
 const props = defineProps({
   accounts: { type: Array, required: true },
 })
 const emit = defineEmits(['change', 'refresh'])
 
-const activeSession = ref(null)
-const running = ref(false)
+const running = computed(() => sessionStore.running)
 const exportFriends = ref({})
 
 function emitChange() { emit('change') }
@@ -149,56 +141,21 @@ async function openExports() {
 }
 
 async function openSession(method, payload, title, uniqueId) {
-  if (running.value) return
-  running.value = true
+  if (sessionStore.running) return
+  sessionStore.running = true
   try {
     const res = await py(method, payload)
     if (!res?.ok) throw new Error(res?.error || '启动失败')
-    running.value = true
-    activeSession.value = {
+    setActiveSession({
       id: res.session,
       kind: method === 'account_chat_export_start' ? 'export' : method === 'account_conversations_start' ? 'conversations' : 'login',
       title,
       uniqueId,
-    }
+    })
   } catch (e) {
-    running.value = false
+    sessionStore.running = false
     ElMessage({ type: 'error', message: String(e.message || e) })
   }
-}
-
-function onSavedLogin(payload) {
-  const account = payload.account
-  if (!account?.unique_id) return
-  const index = props.accounts.findIndex(
-    (a) => a.unique_id && a.unique_id.toLowerCase() === account.unique_id.toLowerCase(),
-  )
-  if (index >= 0) {
-    // 刷新已有账号：保留目标好友，更新其余字段
-    const existing = props.accounts[index]
-    props.accounts.splice(index, 1, {
-      ...existing,
-      username: account.username || existing.username,
-      unique_id: account.unique_id,
-      cookies: account.cookies,
-      profile_folder: account.profile_folder || existing.profile_folder,
-      fingerprint: account.fingerprint || existing.fingerprint,
-    })
-    ElMessage({ type: 'success', message: `已更新「${account.unique_id}」的登录信息` })
-  } else {
-    // 添加新账号
-    props.accounts.push({
-      ...account,
-      targets: [],
-    })
-    ElMessage({ type: 'success', message: `已添加账号「${account.unique_id}」` })
-  }
-  emit('change')
-}
-
-function onConversationsSaved(_payload) {
-  ElMessage({ type: 'success', message: '会话列表已保存，正在刷新…' })
-  emit('refresh')
 }
 </script>
 

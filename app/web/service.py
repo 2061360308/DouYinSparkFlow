@@ -8,6 +8,9 @@
 
 from __future__ import annotations
 
+import json
+import os
+import subprocess
 from datetime import datetime
 from pathlib import Path
 
@@ -352,15 +355,23 @@ class ScheduleService:
 # 打开目录 / URL
 # ---------------------------------------------------------------------------
 class DesktopActions:
+    def __init__(self, web_mode: bool = False) -> None:
+        # web（Docker）模式没有桌面，目录/外链由前端处理，这里只返回路径
+        self.web_mode = web_mode
+
     def open_env_dir(self, env_path) -> dict:
         target = Path(env_path).parent
         target.mkdir(parents=True, exist_ok=True)
+        if self.web_mode:
+            return {"path": str(target), "web": True}
         return {"path": open_in_system(target)}
 
     def open_external_url(self, payload) -> dict:
         url = str((payload or {}).get("url") or "").strip()
         if not url:
             raise AppError("open_external_url 需要 url")
+        if self.web_mode:
+            return {"ok": True, "url": url, "web": True}
         import webbrowser
 
         try:
@@ -391,8 +402,23 @@ def _read_day_log(day: str) -> str:
     return "\n".join(lines)
 
 
+_CONSOLE_HISTORY = Path(TASK_LOG).parent / "run-history.json"
+
+
+def _read_console_history() -> dict:
+    """Docker/web 模式下由 run-task.sh 写入的每日执行结果。"""
+    try:
+        raw = json.loads(_CONSOLE_HISTORY.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
 class LogService:
     """执行日志：按天历史（热力图） + 某天的任务日志。"""
+
+    def __init__(self, web_mode: bool = False) -> None:
+        self.web_mode = web_mode
 
     def history(self, _payload=None) -> dict:
         try:
@@ -411,6 +437,8 @@ class LogService:
     def open_log_dir(self, _payload=None) -> dict:
         target = Path(TASK_LOG).parent
         target.mkdir(parents=True, exist_ok=True)
+        if self.web_mode:
+            return {"path": str(target), "web": True}
         return {"path": open_in_system(target)}
 
 
@@ -418,13 +446,20 @@ class LogService:
 # 门面
 # ---------------------------------------------------------------------------
 class Service:
-    """把上面三块拼起来，对外保持原有方法名（host / 测试都用它）。"""
+    """把上面三块拼起来，对外保持原有方法名（host / 测试都用它）。
 
-    def __init__(self, env_path=None) -> None:
+    web_mode=True 时运行在 Docker HTTP 控制台：
+    - 登录浏览器走 headless；
+    - 桌面目录/外链操作只返回路径，不做系统调用；
+    - 执行状态/历史改为容器 cron 与 run-history.json。
+    """
+
+    def __init__(self, env_path=None, web_mode: bool = False) -> None:
+        self.web_mode = web_mode
         self.config_service = ConfigService(env_path)
         self.schedule = ScheduleService(self.config_service)
-        self.desktop = DesktopActions()
-        self.logs = LogService()
+        self.desktop = DesktopActions(web_mode)
+        self.logs = LogService(web_mode)
         self.env_path = self.config_service.env_path
 
     @property
@@ -436,14 +471,22 @@ class Service:
 
     def get_config(self, _payload=None) -> dict:
         data = self.config_service.to_payload()
-        data["schedule"] = self.schedule.status()
+        data["schedule"] = self.schedule_status()
         return data
 
     def save_config(self, payload) -> dict:
         result = self.config_service.save(payload)
-        result["notes"].extend(
-            self.schedule.resync_scheduled(self.config_service.config.run_time)
-        )
+        if self.web_mode:
+            # 容器里保存后立即把新的 CRON_* 写进 cron；本地调试没有该脚本，跳过
+            if Path("/app/docker/apply-config.sh").is_file():
+                reload = self.console_reload_cron()
+                if not reload.get("ok"):
+                    detail = reload.get("error") or reload.get("stderr") or reload.get("code")
+                    result.setdefault("notes", []).append(f"容器定时重载失败：{detail}")
+        else:
+            result["notes"].extend(
+                self.schedule.resync_scheduled(self.config_service.config.run_time)
+            )
         return result
 
     def clean_orphans(self, _payload=None) -> dict:
@@ -467,16 +510,137 @@ class Service:
             raise AppError(message)
         return {"ok": True}
 
+    # -- Docker/web 控制台状态 ---------------------------------------------
+    def console_status(self, _payload=None) -> dict:
+        from datetime import date, datetime, timedelta
+        from dotenv import dotenv_values
+
+        values = {}
+        try:
+            values = {
+                k: v for k, v in dotenv_values(str(self.env_path)).items() if v is not None
+            }
+        except Exception:
+            values = {}
+
+        def as_int(key, default):
+            try:
+                return int(str(values.get(key, default)).strip() or default)
+            except (TypeError, ValueError):
+                return default
+
+        hour = max(0, min(23, as_int("CRON_HOUR", 9)))
+        minute = max(0, min(59, as_int("CRON_MINUTE", 0)))
+        second = max(0, min(59, as_int("CRON_SECOND", 0)))
+        tz_name = str(values.get("TZ") or "UTC")
+
+        history = _read_console_history()
+        today = date.today()
+        yesterday = today - timedelta(days=1)
+
+        # 容器 cron 真实状态
+        in_docker = Path("/app/docker/apply-config.sh").is_file()
+        cron_file = Path("/etc/cron.d/douyin-spark-flow")
+        file_exists = cron_file.is_file()
+        cron_running = None
+        try:
+            proc = subprocess.run(
+                ["pgrep", "-x", "cron"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            cron_running = proc.returncode == 0
+        except Exception:
+            cron_running = None
+
+        if not in_docker:
+            detail = "本地调试未启用容器 cron"
+        elif not file_exists:
+            detail = "cron 配置文件不存在"
+        elif cron_running is False:
+            detail = "cron 进程未运行"
+        elif cron_running is None:
+            detail = "无法检测 cron 进程"
+        else:
+            detail = "容器内 cron 已启用"
+
+        installed = file_exists and (cron_running is not False)
+
+        # 下次执行时间（按 .env 的 TZ）
+        try:
+            from zoneinfo import ZoneInfo
+
+            tzinfo = ZoneInfo(tz_name)
+        except Exception:
+            tzinfo = None
+        try:
+            now = datetime.now(tzinfo) if tzinfo else datetime.now()
+            target = now.replace(hour=hour, minute=minute, second=second, microsecond=0)
+            if target <= now:
+                target += timedelta(days=1)
+            next_run = target.strftime("%Y-%m-%d %H:%M:%S")
+        except Exception:
+            next_run = ""
+
+        return {
+            "mode": "docker",
+            "mode_label": "容器定时",
+            "backend": "cron",
+            "available": in_docker,
+            "installed": installed,
+            "cron_file_exists": file_exists,
+            "cron_running": cron_running,
+            "detail": detail,
+            "next_run": next_run,
+            "run_time": f"{hour:02d}:{minute:02d}",
+            "run_second": second,
+            "tz": tz_name,
+            "run": {
+                "today": history.get(today.isoformat()),
+                "yesterday": history.get(yesterday.isoformat()),
+            },
+            "modes": [],
+            "mode_labels": {},
+        }
+
+    def console_reload_cron(self, _payload=None) -> dict:
+        """重生成容器 cron/env。只执行固定脚本，不接受任意命令。"""
+        script = Path("/app/docker/apply-config.sh")
+        if not script.is_file():
+            return {"ok": False, "error": f"脚本不存在：{script}"}
+        try:
+            proc = subprocess.run(
+                ["bash", str(script)],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        return {
+            "ok": proc.returncode == 0,
+            "code": proc.returncode,
+            "stdout": (proc.stdout or "")[-2000:],
+            "stderr": (proc.stderr or "")[-2000:],
+        }
+
     def schedule_status(self, _payload=None) -> dict:
-        return self.schedule.status()
+        return self.console_status() if self.web_mode else self.schedule.status()
 
     def schedule_set_mode(self, payload) -> dict:
+        if self.web_mode:
+            return {"ok": True, "schedule": self.console_status()}
         return self.schedule.set_mode(payload)
 
     def schedule_cancel(self, _payload=None) -> dict:
+        if self.web_mode:
+            return self.console_status()
         return self.schedule.cancel()
 
     def schedule_history(self, _payload=None) -> dict:
+        if self.web_mode:
+            return {"days": _read_console_history()}
         return self.logs.history()
 
     def schedule_day_log(self, payload) -> dict:
@@ -489,12 +653,13 @@ class Service:
         return self.config_service.ping()
 
 
-def make_bridge(bridge, worker_factory=None) -> "AccountOperator":
+def make_bridge(bridge, worker_factory=None, web_mode: bool = False) -> "AccountOperator":
     """把 Service 与浏览器账号操作注册进桥。返回 AccountOperator（宿主主循环要 pump 它）。"""
     from app.browser.sessions import AccountOperator
 
-    service = Service()
-    ops = AccountOperator(bridge, worker_factory=worker_factory)
+    env_override = os.getenv("CONSOLE_ENV_FILE", "").strip() or None
+    service = Service(env_path=env_override, web_mode=web_mode)
+    ops = AccountOperator(bridge, worker_factory=worker_factory, login_headless=web_mode)
     from app.ai_chat import ChatController
     ops.ai_chat = ChatController()
     bridge.register_all(
@@ -519,10 +684,16 @@ def make_bridge(bridge, worker_factory=None) -> "AccountOperator":
         account_open_browser=ops.open_browser,
         account_probe=ops.probe,
         account_grab=ops.grab,
+        account_close_window=ops.close_window,
         account_shutdown=ops.shutdown,
         ai_chat_status=ops.ai_chat.status,
         ai_chat_start=lambda _p: ops.ai_chat.start(service.config),
         ai_chat_stop=ops.ai_chat.stop,
         ai_chat_test=ops.ai_chat.test,
     )
+    if web_mode:
+        bridge.register_all(
+            console_status=service.console_status,
+            console_reload_cron=service.console_reload_cron,
+        )
     return ops

@@ -464,6 +464,14 @@ class BrowserLoginWorker(threading.Thread):
         self._interceptors_ready = False
         # 打开的是自定义页面（回归脚本 / 排错）而非抖音聊天页
         self.custom_page = False
+        # web 控制台远程画面：帧缓冲 + 采集去重（只在工作线程写，其他线程读）
+        self._frame_lock = threading.Lock()
+        self._frame = {"seq": 0, "jpeg": b"", "width": 0, "height": 0, "at": 0.0}
+        self._capture_pending = False
+        # web 控制台输入：单独缓冲 + 合并连续 mousemove，避免命令队列被拖慢
+        self._input_lock = threading.Lock()
+        self._pending_input: list = []
+        self._input_wake_pending = False
 
     # -- 对外接口 -----------------------------------------------------------
     def send(self, command: str, payload=None) -> None:
@@ -490,6 +498,46 @@ class BrowserLoginWorker(threading.Thread):
         except Exception:
             return False
 
+    # -- web 控制台：截图 / 输入 -------------------------------------------
+    def request_capture(self) -> None:
+        """请求抓一帧；已有请求排队时直接复用，避免截图命令堆积。"""
+        if self._capture_pending:
+            return
+        self._capture_pending = True
+        self.commands.put(("capture", None))
+
+    def frame(self) -> dict:
+        with self._frame_lock:
+            return dict(self._frame)
+
+    def send_input(self, events) -> None:
+        if not events:
+            return
+        with self._input_lock:
+            for event in events:
+                if not isinstance(event, dict):
+                    continue
+                # 连续 mousemove 只保留最新一条，点击/按键/滚轮严格保序
+                if (
+                    event.get("type") == "move"
+                    and self._pending_input
+                    and self._pending_input[-1].get("type") == "move"
+                ):
+                    self._pending_input[-1] = event
+                    continue
+                self._pending_input.append(event)
+            if not self._input_wake_pending:
+                self._input_wake_pending = True
+                self.commands.put(("input", None))
+
+    def _apply_pending_input(self) -> None:
+        with self._input_lock:
+            self._input_wake_pending = False
+            events = self._pending_input
+            self._pending_input = []
+        if events:
+            self._input(events)
+
     # -- 主循环 -------------------------------------------------------------
     def run(self) -> None:
         launch = load_cloakbrowser()
@@ -511,11 +559,19 @@ class BrowserLoginWorker(threading.Thread):
                     self._conversations()
                 elif command == "chat_export":
                     self._chat_export(payload or {})
+                elif command == "capture":
+                    self._capture()
+                elif command == "input":
+                    self._apply_pending_input()
+                elif command == "close_window":
+                    self._close_window()
                 elif command == "shutdown":
                     self._close()
                     break
             except Exception as exc:
                 self.emit("error", f"{type(exc).__name__}: {exc}")
+                if command == "capture":
+                    self._capture_pending = False
         # 线程收尾：不管怎么退出，都别把 gost 留在后台
         self._stop_tunnel()
         self.emit("done")
@@ -530,6 +586,92 @@ class BrowserLoginWorker(threading.Thread):
         self.self_error = ""
         self._interceptors_ready = False
         self.custom_page = False
+        with self._frame_lock:
+            self._frame = {"seq": 0, "jpeg": b"", "width": 0, "height": 0, "at": 0.0}
+        self._capture_pending = False
+        with self._input_lock:
+            self._pending_input = []
+            self._input_wake_pending = False
+
+    # -- web 控制台：截图 / 输入 -------------------------------------------
+    def _capture(self) -> None:
+        self._capture_pending = False
+        page = self.page
+        if page is None:
+            return
+        try:
+            if page.is_closed():
+                return
+            vp = page.evaluate(
+                "() => ({w: window.innerWidth, h: window.innerHeight})"
+            ) or {}
+            jpeg = page.screenshot(type="jpeg", quality=60)
+        except Exception:
+            return
+        with self._frame_lock:
+            self._frame = {
+                "seq": self._frame.get("seq", 0) + 1,
+                "jpeg": jpeg,
+                "width": int(vp.get("w") or 0),
+                "height": int(vp.get("h") or 0),
+                "at": time.time(),
+            }
+
+    def _input(self, events) -> None:
+        page = self.page
+        if page is None or not events:
+            return
+        try:
+            if page.is_closed():
+                return
+            vp = page.evaluate(
+                "() => ({w: window.innerWidth, h: window.innerHeight})"
+            ) or {}
+            width = float(vp.get("w") or 0)
+            height = float(vp.get("h") or 0)
+            if width <= 0 or height <= 0:
+                return
+
+            def px(ev):
+                return float(ev.get("x") or 0) * width, float(ev.get("y") or 0) * height
+
+            for ev in events:
+                if not isinstance(ev, dict):
+                    continue
+                kind = str(ev.get("type") or "")
+                if kind == "move":
+                    x, y = px(ev)
+                    page.mouse.move(x, y)
+                elif kind in ("down", "up"):
+                    x, y = px(ev)
+                    button = str(ev.get("button") or "left")
+                    (page.mouse.down if kind == "down" else page.mouse.up)(button=button)
+                elif kind == "click":
+                    x, y = px(ev)
+                    page.mouse.click(
+                        x, y,
+                        button=str(ev.get("button") or "left"),
+                        click_count=int(ev.get("count") or 1),
+                    )
+                elif kind == "wheel":
+                    page.mouse.wheel(float(ev.get("dx") or 0), float(ev.get("dy") or 0))
+                elif kind == "key":
+                    key = str(ev.get("key") or "")
+                    action = str(ev.get("action") or "press")
+                    if not key:
+                        continue
+                    if action == "down":
+                        page.keyboard.down(key)
+                    elif action == "up":
+                        page.keyboard.up(key)
+                    else:
+                        page.keyboard.press(key)
+                elif kind == "text":
+                    text = str(ev.get("text") or "")
+                    if text:
+                        page.keyboard.insert_text(text)
+        except Exception as exc:
+            self.log(f"输入转发失败：{type(exc).__name__}: {exc}")
 
     # -- 登录态判定（借 core/douyin_im） -------------------------------------
     def _login_verdict(self, *, deep: bool = False) -> dict:
@@ -1192,6 +1334,24 @@ class BrowserLoginWorker(threading.Thread):
                 "capture_error": self.self_error,
             },
         )
+
+    def _close_window(self) -> None:
+        """只关闭浏览器窗口/context，保留 worker 线程和会话。
+
+        对应桌面端用户手动关浏览器窗口：下一步 probe 会得到 running=False，
+        日志弹窗显示“浏览器已关闭”，用户仍可「重新打开浏览器」。
+        """
+        if self.ctx is None:
+            self._stop_tunnel()
+            return
+        try:
+            self.ctx.close()
+        except Exception:
+            pass
+        self._reset()
+        self._stop_tunnel()
+        self.log("浏览器窗口已关闭，可在会话窗口重新打开")
+        self.emit("status", "浏览器已关闭 — 可在会话窗口点「重新打开浏览器」")
 
     def _close(self) -> None:
         if self.ctx is None:

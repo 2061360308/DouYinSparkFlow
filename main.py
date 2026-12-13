@@ -2,6 +2,7 @@
 
     python main.py [task]          跑一轮任务（默认；GitHub Actions / Docker cron）
     python main.py fc              云函数模式：起 HTTP Server 等定时触发器
+    python main.py console         Docker/web 控制台：HTTP + 登录截图/输入转发
     python main.py app             本地可视化工具（配置生成 / 账户登录 / 定时任务）
     python main.py chat            常驻 AI 陪聊（Ctrl+C 停止）
     python main.py scheduler ...   注册/卸载本机系统定时任务（见 app/scheduler/）
@@ -16,6 +17,12 @@ import sys
 
 def _load_env() -> None:
     """加载 .env：优先当前目录，其次工具数据目录（deb 装在 /opt 时）。"""
+    override = os.getenv("CONSOLE_ENV_FILE", "").strip()
+    if override:
+        from dotenv import load_dotenv
+
+        load_dotenv(override)
+        return
     if os.path.exists(".env"):
         from dotenv import load_dotenv
 
@@ -50,6 +57,10 @@ def main():
         from core.fc_server import serve
 
         serve()
+    elif MODE in {"console", "web", "webconsole"}:
+        from app.web.http_host import serve as console_serve
+
+        raise SystemExit(console_serve())
     elif MODE in {"task", "run", "cli", ""}:
         from core.tasks import runTasks
 

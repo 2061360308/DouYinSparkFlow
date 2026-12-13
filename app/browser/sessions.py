@@ -119,12 +119,14 @@ class BrowserSession:
 class AccountOperator:
     """管理所有浏览器会话，并把它们的事件推送到前端。"""
 
-    def __init__(self, bridge, worker_factory: Callable | None = None) -> None:
+    def __init__(self, bridge, worker_factory: Callable | None = None, login_headless: bool = False) -> None:
         self.bridge = bridge
         self.sessions: dict[str, BrowserSession] = {}
         self.lock = threading.Lock()
         # 测试可注入假 worker；默认构造真 BrowserLoginWorker
         self.worker_factory = worker_factory or self._default_worker
+        # Docker/web 控制台没有桌面窗口，登录也用无头浏览器
+        self.login_headless = login_headless
 
     def _default_worker(self, **kwargs) -> BrowserLoginWorker:
         return BrowserLoginWorker(**kwargs)
@@ -208,8 +210,39 @@ class AccountOperator:
     def shutdown(self, payload=None) -> dict:
         return self._send(self._session_id(payload), "shutdown")
 
+    def close_window(self, payload=None) -> dict:
+        """只关浏览器窗口，保留会话（日志弹窗可重新打开）。"""
+        return self._send(self._session_id(payload), "close_window")
+
     def _session_id(self, payload) -> str:
         return str((payload or {}).get("session") or "").strip()
+
+    # -- web 控制台：远程画面 / 输入 ---------------------------------------
+    def _session(self, session_id: str):
+        session = self.sessions.get(session_id)
+        if session is None or session.closed:
+            return None
+        return session
+
+    def request_frame(self, session_id: str) -> dict:
+        session = self._session(session_id)
+        if session is None:
+            return {}
+        session.worker.request_capture()
+        return session.worker.frame()
+
+    def frame(self, session_id: str) -> dict:
+        session = self._session(session_id)
+        if session is None:
+            return {}
+        return session.worker.frame()
+
+    def input(self, session_id: str, events) -> dict:
+        session = self._session(session_id)
+        if session is None:
+            return {"ok": False, "error": "会话不存在或已结束"}
+        session.worker.send_input(events)
+        return {"ok": True}
 
     def _send(self, session_id, command, payload=None):
         session = self.sessions.get(session_id)
@@ -240,9 +273,12 @@ class AccountOperator:
         profile_dir = profile_store.profile_dir(folder)
         proxy = settings.proxy_config()
 
-        worker = self.worker_factory(
+        worker_kwargs = dict(
             profile_dir=profile_dir, fingerprint=fingerprint, proxy=proxy
         )
+        if self.login_headless:
+            worker_kwargs["headless"] = True
+        worker = self.worker_factory(**worker_kwargs)
         session = BrowserSession(
             session_id=uuid.uuid4().hex[:8],
             mode="login",
