@@ -23,10 +23,23 @@ services:
       LAUNCH_MODE: cron
       GITHUB_ACTIONS: "true"
       PYTHONUNBUFFERED: "1"
+      # 数据目录：profiles / profiles.json / local.json / logs 都落在这里
+      APP_DATA_DIR: /app/data
+      # web 控制台（与 cron 一起常驻）
+      CONSOLE_ENABLED: "1"
+      CONSOLE_PORT: "8080"
+      CONSOLE_USER: "${CONSOLE_USER:-admin}"
+      # 必填：浏览器访问控制台时会弹 Basic Auth（用户名 + 密码）
+      CONSOLE_TOKEN: "${CONSOLE_TOKEN:?请设置 CONSOLE_TOKEN（控制台密码）}"
+    ports:
+      # web 控制台：http://<宿主机>:8080
+      - "${CONSOLE_PORT:-8080}:8080"
     volumes:
-      # 配置（含 TASKS / COOKIES_* / CRON_HOUR / TZ），只读挂载
-      - ${CONFIG_ENV_FILE:-./config/.env}:/app/.env:ro
-      - ${LOGS_DIR:-./logs}:/app/logs
+      # 配置（含 TASKS / COOKIES_* / CRON_HOUR / TZ）；网页修可修改，故可写
+      - ${CONFIG_ENV_FILE:-./config/.env}:/app/.env:rw
+      # 登录态/配置持久化 + 任务日志
+      - ${DATA_DIR:-./config/data}:/app/data
+      - ${LOGS_DIR:-./logs}:/app/data/logs
 
   # ===========================================================================
   # ② 配套代理：给本地 app 提供与任务容器一致的出口

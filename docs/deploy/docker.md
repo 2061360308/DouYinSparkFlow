@@ -38,13 +38,29 @@ Gost官方镜像为；`gogost/gost:3.3.0`
 
 国内加速可选：`crpi-yagm0mg4gyj902wq.cn-hangzhou.personal.cr.aliyuncs.com/oilu/gost:latest`
 
+### Web 控制台
+
+容器会同时启动一个 HTTP 控制台（与 cron 常驻），复用桌面 app 的界面：
+
+- 访问：`http://<宿主机>:8080`（可用 `CONSOLE_PORT` 修改）
+- 登录：浏览器会弹 Basic Auth，用户名 `CONSOLE_USER`（默认 `admin`），密码 `CONSOLE_TOKEN`（必填）
+- 功能：配置修改、账号登录（headless 截图 + 鼠标/键盘转发）、拉取会话、日志查看、AI 陪聊、手动/定时任务
+- 数据持久化：`profiles/`、`profiles.json`、`local.json`、`logs/` 都在 `APP_DATA_DIR=/app/data`，对应 `./config/data`
+- 修改 `.env` / 执行时间后保存，会自动重新生成容器 cron
+
+> 控制台能看到账号 Cookie 和任务控制权，务必设置足够强的 `CONSOLE_TOKEN`，不要裸暴露公网；建议放在 HTTPS 反代之后。
+
 ## 3. 准备配置目录
 
 ```bash
-mkdir -p ./config ./logs
+mkdir -p ./config ./config/data ./logs
 ```
 
-把 app 生成的 `.env` 放到 `./config/.env`。
+把 app 生成的 `.env` 放到 `./config/.env`，并设置控制台密码：
+
+```bash
+export CONSOLE_TOKEN='换成一个足够长的随机串'
+```
 
 ## 4. 启动
 

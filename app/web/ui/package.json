@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vite build"
+    "build": "vite build",
+    "build:web": "vite build --mode web"
   },
   "dependencies": {
     "@lucide/vue": "^1.51.0",

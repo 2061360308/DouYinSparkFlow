@@ -8,10 +8,14 @@
 const handlers = new Map()
 const pending = []
 
-// 注册在 window 上：主循环用 page.evaluate 调用它推事件
+// 注册到 window 上：主循环用 page.evaluate 调用它推事件
+// 同一个事件允许多个订阅者（例如日志弹窗与远程浏览器窗口同时监听 browser_event）
 window.__pyOn = (event, data) => {
-  const handler = handlers.get(event)
-  if (handler) handler(data)
+  const set = handlers.get(event)
+  if (!set) return
+  Array.from(set).forEach((handler) => {
+    try { handler(data) } catch (e) {}
+  })
 }
 
 function callNow(method, payload) {
@@ -44,6 +48,16 @@ function flushPending() {
 setInterval(flushPending, 120)
 
 export function on(event, handler) {
-  handlers.set(event, handler)
-  return () => handlers.delete(event)
+  let set = handlers.get(event)
+  if (!set) {
+    set = new Set()
+    handlers.set(event, set)
+  }
+  set.add(handler)
+  return () => {
+    const current = handlers.get(event)
+    if (!current) return
+    current.delete(handler)
+    if (!current.size) handlers.delete(event)
+  }
 }

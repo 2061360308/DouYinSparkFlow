@@ -56,6 +56,9 @@ app/local.json
 # 窗口尺寸/位置/最大化状态的记忆，跟着本机走，不入库
 app/window.json
 
+# 本地调试 Web 控制台的数据目录（profiles / logs / 配置）
+.console-dev/
+
 # 调度模块的元数据（当前模式、运行状态、生成的包装脚本），跟着本机走，不入库
 .scheduler/
 

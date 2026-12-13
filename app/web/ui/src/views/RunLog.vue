@@ -19,7 +19,7 @@
         <span class="lg"><i class="cell err" />失败</span>
       </div>
       <button class="tbtn" @click="refreshAll">刷新</button>
-      <button class="tbtn" @click="openLogDir">打开日志目录</button>
+      <button v-if="!IS_WEB" class="tbtn" @click="openLogDir">打开日志目录</button>
     </div>
 
     <div v-if="historyError" class="rl-warn">{{ historyError }}</div>
@@ -59,6 +59,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { py } from '../api'
+import { IS_WEB } from '../platform'
 
 const days = ref({})
 const historyError = ref('')

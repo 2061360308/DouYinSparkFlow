@@ -20,12 +20,28 @@
         <span class="ep-title">执行情况</span>
         <span class="ep-mode">{{ schedule.mode_label || schedule.mode }}</span>
         <span class="spacer" />
-        <button class="tbtn" @click="$emit(schedule.installed ? 'cancel' : 'reregister')">
+        <button v-if="!IS_WEB" class="tbtn" @click="$emit(schedule.installed ? 'cancel' : 'reregister')">
           {{ schedule.installed ? '取消' : '重新注册' }}
         </button>
       </div>
       <div class="ep-grid">
-        <template v-if="schedule.mode === 'scheduled'">
+        <template v-if="schedule.mode === 'docker'">
+          <div class="ep-row">
+            <span class="ep-key">注册状态</span>
+            <span class="ep-val" :class="schedule.installed ? 'ok' : 'warn'">
+              {{ schedule.detail || (schedule.installed ? '容器内 cron 已启用' : '未启用') }}
+            </span>
+          </div>
+          <div class="ep-row">
+            <span class="ep-key">执行时间</span>
+            <span class="ep-val">{{ schedule.run_time ? '每天 ' + schedule.run_time : '（未设置）' }} <span class="dim">({{ schedule.tz || 'UTC' }})</span></span>
+          </div>
+          <div class="ep-row">
+            <span class="ep-key">下次执行</span>
+            <span class="ep-val">{{ schedule.installed ? (schedule.next_run || '—') : '—' }}</span>
+          </div>
+        </template>
+        <template v-else-if="schedule.mode === 'scheduled'">
           <div class="ep-row">
             <span class="ep-key">注册状态</span>
             <span class="ep-val" :class="schedule.installed ? 'ok' : 'warn'">
@@ -55,7 +71,7 @@
 
     <div class="toolbar">
       <button class="tbtn" @click="copy">复制 .env 内容</button>
-      <button class="tbtn" @click="open">打开程序目录</button>
+      <button v-if="!IS_WEB" class="tbtn" @click="open">打开程序目录</button>
       <button v-if="(data.orphans ?? []).length" class="tbtn warn" @click="clean">清理 {{ data.orphans.length }} 个旧变量</button>
     </div>
 
@@ -89,6 +105,7 @@
 <script setup>
 import { computed, ref } from 'vue'
 import { ElMessage } from 'element-plus'
+import { IS_WEB } from '../platform'
 
 const props = defineProps({
   data: { type: Object, required: true },
@@ -99,7 +116,10 @@ const emit = defineEmits(['clean', 'copy', 'open', 'cancel', 'reregister'])
 const filter = ref('')
 
 const showExecPanel = computed(
-  () => props.schedule.mode === 'scheduled' || props.schedule.mode === 'boot',
+  () =>
+    props.schedule.mode === 'scheduled' ||
+    props.schedule.mode === 'boot' ||
+    props.schedule.mode === 'docker',
 )
 
 const envList = computed(() =>
@@ -194,6 +214,7 @@ function clean() {
 .ep-val.ok { color: #0f766e; }
 .ep-val.warn { color: #92400e; }
 .ep-val.err { color: #b91c1c; }
+.dim { color: var(--vg-fg-4); font-size: 11.5px; }
 
 .tbtn {
   padding: 5px 12px; border: none; border-radius: var(--vg-radius-sm);

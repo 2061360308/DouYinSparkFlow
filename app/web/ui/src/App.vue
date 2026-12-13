@@ -35,7 +35,7 @@
             <BaseConfig v-if="activeView === 'base'" :config="state.config" :options="state.options" @change="markDirty" />
             <Accounts v-if="activeView === 'accounts'" :accounts="state.config.accounts" @change="markDirty" @refresh="load" />
             <AiChat v-if="activeView === 'ai-chat'" :config="state.config" @change="markDirty" @start="startAiChat" />
-            <Tunnel v-if="activeView === 'tunnel' && isConfigMode" :proxy="state.proxy" @change="markDirty" />
+            <Tunnel v-if="activeView === 'tunnel' && (IS_WEB || isConfigMode)" :proxy="state.proxy" @change="markDirty" />
             <Summary v-if="activeView === 'summary'" :data="state" :status="statusInfo" :schedule="state.schedule" @clean="cleanOrphans" @copy="copyEnv" @open="openEnvDir" @cancel="scheduleCancel" @reregister="scheduleReregister" />
             <RunLog v-if="activeView === 'runlog' && !isConfigMode" />
             <iframe
@@ -77,6 +77,11 @@
       @reload="load"
     />
   </el-drawer>
+
+  <SessionHost
+    @saved-login="onSavedLogin"
+    @conversations-saved="onConversationsSaved"
+  />
 </template>
 
 <script setup>
@@ -94,6 +99,7 @@ import {
   Users,
 } from '@lucide/vue'
 import { py, on } from './api'
+import { IS_WEB } from './platform'
 import BaseConfig from './views/BaseConfig.vue'
 import Accounts from './views/Accounts.vue'
 import AiChat from './views/AiChat.vue'
@@ -101,6 +107,7 @@ import Tunnel from './views/Tunnel.vue'
 import Summary from './views/Summary.vue'
 import RunLog from './views/RunLog.vue'
 import SidebarContent from './views/SidebarContent.vue'
+import SessionHost from './views/SessionHost.vue'
 
 const BREAKPOINT = 768
 
@@ -154,9 +161,11 @@ const resourceItems = [
 ]
 
 // 「生成配置」模式：显示隧道配置、隐藏执行日志；本机执行模式反之
-const isConfigMode = computed(() => state.value?.schedule?.mode === 'config')
+// Docker/web 控制台没有桌面运行模式，直接展示全部导航
+const isConfigMode = computed(() => !IS_WEB && state.value?.schedule?.mode === 'config')
 
 const visibleNavItems = computed(() => {
+  if (IS_WEB) return navItems
   const mode = state.value?.schedule?.mode
   return navItems.filter((item) => {
     if (item.id === 'tunnel') return mode === 'config'
@@ -250,6 +259,7 @@ async function refreshSchedule() {
 }
 
 async function scheduleCancel() {
+  if (IS_WEB) return
   try {
     state.value.schedule = await py('schedule_cancel')
     ElMessage({ type: 'success', message: '已取消系统注册' })
@@ -259,6 +269,7 @@ async function scheduleCancel() {
 }
 
 async function scheduleReregister() {
+  if (IS_WEB) return
   const mode = state.value?.schedule?.mode
   if (mode !== 'scheduled' && mode !== 'boot') return
   try {
@@ -272,6 +283,10 @@ async function scheduleReregister() {
 }
 
 async function openExternal(url) {
+  if (IS_WEB) {
+    window.open(url, '_blank', 'noopener')
+    return
+  }
   try {
     await py('open_external_url', { url })
   } catch (e) {
@@ -403,7 +418,40 @@ async function copyEnv() {
 }
 
 async function openEnvDir() {
+  if (IS_WEB) return
   await py('open_env_dir')
+}
+
+// 登录/会话弹窗已提升到全局 SessionHost，保存后的合并与刷新放在 App 处理
+function onSavedLogin(payload) {
+  const account = payload?.account
+  if (!account?.unique_id || !state.value) return
+  const accounts = state.value.config.accounts
+  const index = accounts.findIndex(
+    (item) => item.unique_id && item.unique_id.toLowerCase() === account.unique_id.toLowerCase(),
+  )
+  if (index >= 0) {
+    // 刷新已有账号：保留目标好友，更新其余字段
+    const existing = accounts[index]
+    accounts.splice(index, 1, {
+      ...existing,
+      username: account.username || existing.username,
+      unique_id: account.unique_id,
+      cookies: account.cookies,
+      profile_folder: account.profile_folder || existing.profile_folder,
+      fingerprint: account.fingerprint || existing.fingerprint,
+    })
+    ElMessage({ type: 'success', message: `已更新「${account.unique_id}」的登录信息` })
+  } else {
+    accounts.push({ ...account, targets: [] })
+    ElMessage({ type: 'success', message: `已添加账号「${account.unique_id}」` })
+  }
+  markDirty()
+}
+
+async function onConversationsSaved(_payload) {
+  ElMessage({ type: 'success', message: '会话列表已保存，正在刷新…' })
+  await load()
 }
 </script>
 

@@ -1,4 +1,14 @@
 ARG PYTHON_IMAGE=python:3.12-slim
+
+# ---- 前端构建（web 控制台） ------------------------------------------------
+# 产物是单文件 index.html（vite-plugin-singlefile），由最终镜像提供服务。
+FROM node:20-slim AS web-builder
+WORKDIR /web
+COPY app/web/ui/package.json app/web/ui/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY app/web/ui/ ./
+RUN npm run build:web
+
 FROM ${PYTHON_IMAGE}
 
 # ---- 镜像版本(单一事实来源: 仓库根目录的 VERSION 文件) ---------------------
@@ -169,7 +179,7 @@ RUN set -eux; \
 WORKDIR /app
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends cron \
+    && apt-get install -y --no-install-recommends cron procps util-linux \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt /tmp/requirements.txt
@@ -177,12 +187,15 @@ RUN pip install --no-cache-dir -r /tmp/requirements.txt
 
 COPY . /app
 COPY VERSION ./VERSION
+COPY --from=web-builder /dist /app/app/web/dist
+RUN mkdir -p /app/data
 
-RUN chmod +x /app/docker/entrypoint.sh /app/docker/entrypoint-cron.sh /app/docker/entrypoint-fc.sh /app/docker/run-task.sh
+RUN chmod +x /app/docker/entrypoint.sh /app/docker/entrypoint-cron.sh /app/docker/entrypoint-fc.sh /app/docker/run-task.sh /app/docker/apply-config.sh
 
 ENV BROWSER_HEADLESS=true \
     DISPLAY=:99 \
     PYTHONUNBUFFERED=1 \
+    APP_DATA_DIR=/app/data \
     IMAGE_VERSION=${IMAGE_VERSION} \
     CLOAKBROWSER_BINARY_PATH=/opt/cloakbrowser/chrome
 

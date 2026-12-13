@@ -1,7 +1,8 @@
 <template>
   <div class="sidebar-content">
     <div class="sidebar-head">
-      <ModeSwitcher :schedule="schedule" :proxy="proxy" @changed="$emit('changed', $event)" />
+      <ModeSwitcher v-if="IS_DESKTOP" :schedule="schedule" :proxy="proxy" @changed="$emit('changed', $event)" />
+      <div v-else class="console-mode-label">在线控制台</div>
     </div>
 
     <nav class="nav-items">
@@ -49,6 +50,7 @@
 <script setup>
 import { ExternalLink } from '@lucide/vue'
 import ModeSwitcher from './ModeSwitcher.vue'
+import { IS_DESKTOP } from '../platform'
 
 defineProps({
   navItems: { type: Array, default: () => [] },
@@ -78,6 +80,18 @@ function onResourceClick(item) {
 }
 
 .sidebar-head { padding: 14px 12px 8px; }
+
+.console-mode-label {
+  display: inline-flex;
+  align-items: center;
+  padding: 8px 12px;
+  border-radius: var(--vg-radius-sm);
+  background: var(--vg-bg-active);
+  color: var(--vg-fg);
+  font-size: 13px;
+  font-weight: 600;
+  width: 100%;
+}
 
 .nav-items {
   padding: 6px 8px;
