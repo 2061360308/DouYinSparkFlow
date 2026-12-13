@@ -26,6 +26,7 @@ services:
       # 数据目录：profiles / profiles.json / local.json / logs 都落在这里
       APP_DATA_DIR: /app/data
       # web 控制台（与 cron 一起常驻）
+      CONSOLE_ENV_FILE: /app/config/.env
       CONSOLE_ENABLED: "1"
       CONSOLE_PORT: "8080"
       CONSOLE_USER: "${CONSOLE_USER:-admin}"
@@ -35,8 +36,8 @@ services:
       # web 控制台：http://<宿主机>:8080
       - "${CONSOLE_PORT:-8080}:8080"
     volumes:
-      # 配置（含 TASKS / COOKIES_* / CRON_HOUR / TZ）；网页修可修改，故可写
-      - ${CONFIG_ENV_FILE:-./config/.env}:/app/.env:rw
+      # 挂载目录，允许在同一目录中原子替换 .env
+      - ${CONFIG_ENV_DIR:-./config}:/app/config:rw
       # 登录态/配置持久化 + 任务日志
       - ${DATA_DIR:-./config/data}:/app/data
       - ${LOGS_DIR:-./logs}:/app/data/logs

@@ -14,8 +14,9 @@ if [[ "${CONSOLE_ENABLED:-1}" = "1" ]]; then
   else
     (
       while true; do
-        python /app/main.py console
-        echo "[console] exited, restarting in 2s" >&2
+        status=0
+        python /app/main.py console || status=$?
+        echo "[console] exited (status=$status), restarting in 2s" >&2
         sleep 2
       done
     ) &

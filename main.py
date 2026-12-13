@@ -17,6 +17,12 @@ import sys
 
 def _load_env() -> None:
     """加载 .env：优先当前目录，其次工具数据目录（deb 装在 /opt 时）。"""
+    override = os.getenv("CONSOLE_ENV_FILE", "").strip()
+    if override:
+        from dotenv import load_dotenv
+
+        load_dotenv(override)
+        return
     if os.path.exists(".env"):
         from dotenv import load_dotenv
 

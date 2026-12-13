@@ -56,6 +56,8 @@ Gost官方镜像为；`gogost/gost:3.3.0`
 mkdir -p ./config ./config/data ./logs
 ```
 
+Compose 挂载整个配置目录，以便保存时原子替换文件。默认路径不变。原先自定义了 CONFIG_ENV_FILE 的部署请改用 CONFIG_ENV_DIR 指定专用目录，文件名固定为 .env。请勿挂载包含其他敏感文件的目录。
+
 把 app 生成的 `.env` 放到 `./config/.env`，并设置控制台密码：
 
 ```bash

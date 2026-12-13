@@ -145,13 +145,11 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         if not header.startswith("Basic "):
             return False
         try:
-            raw = base64.b64decode(header[6:].strip()).decode("utf-8")
-        except Exception:
+            raw = base64.b64decode(header[6:].strip(), validate=True)
+        except ValueError:
             return False
-        user, _, password = raw.partition(":")
-        return hmac.compare_digest(user, CONSOLE_USER) and hmac.compare_digest(
-            password, CONSOLE_TOKEN
-        )
+        expected = f"{CONSOLE_USER}:{CONSOLE_TOKEN}".encode("utf-8")
+        return hmac.compare_digest(raw, expected)
 
     def _require_auth(self) -> bool:
         if self._authorized():
