@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from core.douyin_im import DouyinIM, STATUS_READY
+from core.msg_builder import TemplateMessage
 from core import tasks
 
 
@@ -106,7 +107,11 @@ class TaskDeliveryTests(unittest.TestCase):
         im.type_and_send.side_effect = responses
         im.last_scan = {}
         im.fold_groups.return_value = {}
-        with patch.object(tasks, "DouyinIM", return_value=im), patch.object(tasks, "build_message", return_value="测试消息"):
+        with patch.object(tasks, "DouyinIM", return_value=im), patch.object(
+            tasks,
+            "build_messages",
+            return_value=[TemplateMessage(kind="text", content="测试消息")],
+        ):
             result = tasks.do_user_task(browser, "测试账号", [], [])
         return result, im
 

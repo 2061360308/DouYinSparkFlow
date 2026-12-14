@@ -8,11 +8,16 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
+import re
 import subprocess
+import time
+import uuid
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
 
 from app.config import env_store, notify_spec, profile_store, settings
 from app.config.models import (
@@ -25,8 +30,10 @@ from app.config.models import (
 )
 from app.errors import AppError
 from core.ai.config import AIConfig
-from app.paths import ENV_FILE
+from core.emoji import find_dynamic, list_default, list_dynamic
+from app.paths import APP_DIR, ENV_FILE
 from app.util import open_in_system
+from utils.hitokoto import request_hitokoto
 from utils.logger import LOG_FILE as TASK_LOG
 
 # 数值型配置的取值范围（界面渲染与保存时的 clamp 共用）
@@ -445,6 +452,16 @@ class LogService:
 # ---------------------------------------------------------------------------
 # 门面
 # ---------------------------------------------------------------------------
+def _parse_now(value):
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
 class Service:
     """把上面三块拼起来，对外保持原有方法名（host / 测试都用它）。
 
@@ -461,6 +478,7 @@ class Service:
         self.desktop = DesktopActions(web_mode)
         self.logs = LogService(web_mode)
         self.env_path = self.config_service.env_path
+        self._hitokoto_preview_cache = ("", 0.0)
 
     @property
     def config(self) -> Config:
@@ -473,6 +491,124 @@ class Service:
         data = self.config_service.to_payload()
         data["schedule"] = self.schedule_status()
         return data
+
+    # -- 消息模板 / 表情 / 媒体 -------------------------------------------
+    def message_template_parse(self, payload) -> dict:
+        from core.template_model import parse_template
+
+        return parse_template(str((payload or {}).get("template") or ""))
+
+    def message_template_serialize(self, payload) -> dict:
+        from core.template_model import serialize_blocks
+
+        return {"template": serialize_blocks((payload or {}).get("blocks") or [])}
+
+    def message_template_preview(self, payload) -> dict:
+        from core.template_model import preview_template
+
+        payload = payload or {}
+        result = preview_template(
+            template=str(payload.get("template") or ""),
+            blocks=payload.get("blocks"),
+            context=payload.get("context") or {},
+            now=_parse_now(payload.get("now")),
+            hitokoto_text=self._preview_hitokoto(),
+            apply_conditions=bool(payload.get("apply_conditions")),
+        )
+        for message in result.get("messages") or []:
+            if message.get("kind") == "image":
+                if message.get("path"):
+                    message["preview_url"] = self._media_url(message["path"])
+                elif message.get("url"):
+                    message["preview_url"] = message["url"]
+            elif message.get("kind") == "sticker":
+                path = find_dynamic(message.get("name") or "")
+                if path is not None:
+                    message["asset_path"] = str(path)
+                    message["preview_url"] = self._emoji_file_url(path, "dynamic")
+        return result
+
+    def refresh_preview_hitokoto(self, _payload=None) -> dict:
+        text = request_hitokoto(timeout=10)
+        self._hitokoto_preview_cache = (text, time.monotonic())
+        return {"text": text}
+
+    def _preview_hitokoto(self) -> str:
+        text, cached_at = self._hitokoto_preview_cache
+        if text and time.monotonic() - cached_at < 300:
+            return text
+        return text or "每日一言预览（点击刷新）"
+
+    def emoji_catalog(self, payload=None) -> dict:
+        kind = str((payload or {}).get("kind") or "").strip()
+
+        def rows(items):
+            return [
+                {
+                    "name": item.name,
+                    "file": item.path.name,
+                    "url": self._emoji_file_url(item.path, item.kind),
+                }
+                for item in items
+            ]
+
+        result = {}
+        if kind in ("", "default"):
+            result["default"] = rows(list_default())
+        if kind in ("", "dynamic"):
+            result["dynamic"] = rows(list_dynamic())
+        return result
+
+    def save_message_media(self, payload) -> dict:
+        payload = payload or {}
+        image_suffixes = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+        filename = str(payload.get("filename") or "image.png")
+        suffix = Path(filename).suffix.lower()
+        if suffix == ".jpeg":
+            suffix = ".jpg"
+        if suffix not in image_suffixes:
+            raise AppError("只支持 PNG/JPG/GIF/WebP 图片")
+        raw = str(payload.get("content") or "").strip()
+        if raw.startswith("data:") and "," in raw:
+            raw = raw.split(",", 1)[1]
+        if not raw:
+            raise AppError("图片内容为空")
+        try:
+            data = base64.b64decode(raw, validate=True)
+        except Exception:
+            raise AppError("图片内容不是有效的 base64") from None
+        if len(data) > 10 * 1024 * 1024:
+            raise AppError("图片不能超过 10MB")
+        folder = APP_DIR / "message_media"
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / f"{uuid.uuid4().hex}{suffix}"
+        target.write_bytes(data)
+        return {
+            "path": str(target),
+            "name": target.name,
+            "size": len(data),
+            "url": self._media_url(target),
+        }
+
+    def _emoji_file_url(self, path, kind: str) -> str:
+        if self.web_mode:
+            return f"/api/emoji?kind={quote(str(kind))}&name={quote(Path(path).stem)}"
+        return Path(path).resolve().as_uri()
+
+    def _media_url(self, path) -> str:
+        target = Path(path).expanduser()
+        if self.web_mode:
+            try:
+                relative = target.resolve().relative_to(APP_DIR.resolve())
+            except ValueError:
+                return target.resolve().as_uri()
+            if relative.parts and relative.parts[0] in ("message_media", "media_cache"):
+                return (
+                    f"/api/media?dir={quote(relative.parts[0])}"
+                    f"&name={quote(relative.name)}"
+                )
+            return target.resolve().as_uri()
+        return target.resolve().as_uri()
 
     def save_config(self, payload) -> dict:
         result = self.config_service.save(payload)
@@ -676,6 +812,12 @@ def make_bridge(bridge, worker_factory=None, web_mode: bool = False) -> "Account
         schedule_history=service.schedule_history,
         schedule_day_log=service.schedule_day_log,
         open_log_dir=service.open_log_dir,
+        message_template_parse=service.message_template_parse,
+        message_template_serialize=service.message_template_serialize,
+        message_template_preview=service.message_template_preview,
+        emoji_catalog=service.emoji_catalog,
+        refresh_preview_hitokoto=service.refresh_preview_hitokoto,
+        save_message_media=service.save_message_media,
         account_login_start=ops.login_start,
         account_conversations_start=ops.conversations_start,
         account_chat_export_start=ops.chat_export_start,

@@ -21,23 +21,27 @@ allHitokotoTypes = {
 }
 
 
-def request_hitokoto():
-    """请求一言 API 获取一句话"""
-    config = get_config()
-    
-    api_url = hitokotoApi
+def request_hitokoto(types=None, timeout=10):
+    """请求一言 API 获取一句话。
 
-    for t in allHitokotoTypes.keys():
-        if t in config["hitokotoTypes"]:
-            if "?" not in api_url:
-                api_url += "?"
-            if "c=" in api_url:
-                api_url += f"&c={allHitokotoTypes[t]}"
-            else:
-                api_url += f"c={allHitokotoTypes[t]}"
+    types 可以是逗号分隔的中文类型/代码，或列表；为空时使用配置。
+    """
+    config = get_config()
+
+    selected = config.get("hitokotoTypes", []) if types is None else types
+    if isinstance(selected, str):
+        selected = [item.strip() for item in selected.replace("，", ",").split(",") if item.strip()]
+    codes = []
+    for item in selected or []:
+        name = str(item).strip()
+        if name in allHitokotoTypes:
+            codes.append(allHitokotoTypes[name])
+        elif name in allHitokotoTypes.values():
+            codes.append(name)
+    params = [("c", code) for code in codes] if codes else None
 
     try:
-        response = requests.get(api_url, timeout=10)
+        response = requests.get(hitokotoApi, params=params, timeout=timeout)
         response.raise_for_status()
         data = response.json()
         theFrom = data.get("from")

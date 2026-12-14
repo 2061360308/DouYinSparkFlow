@@ -11,6 +11,7 @@ from core.ai.config import AIConfig
 from core.ai.engine import ReplyEngine
 from core.ai.runner import run_account
 from core.douyin_im import JS_CHAT_MESSAGES
+from core.im_sender import JS_MARK_SHARE_ROW
 
 
 @unittest.skipUnless(browser_binary().is_file(), '缺少 Chromium')
@@ -42,6 +43,26 @@ class MediaMessageTests(unittest.TestCase):
               document.querySelector('#messages').append(el);
             }}''', fixtures)
             return page.evaluate(JS_CHAT_MESSAGES, {'conv_id':'a', 'self_uid':'self', 'include_media':include_media})
+        finally:
+            page.close()
+
+    def test_video_share_requires_one_exact_recipient(self):
+        page = self.browser.new_page()
+        try:
+            for action in ("分享", "发送"):
+                def row(name):
+                    return f"<div><span>{name}<br>583</span><button>{action}</button></div>"
+
+                for names, result in [
+                    (["好友二"], "not-found"),
+                    (["好友", "好友"], "ambiguous"),
+                    (["好友二", "好友"], "ok"),
+                ]:
+                    rows = "".join(row(name) for name in names)
+                    page.set_content(f'<div data-im-share-panel="1">{rows}</div>')
+                    self.assertEqual(page.evaluate(JS_MARK_SHARE_ROW, "好友"), result)
+                    buttons = page.locator('[data-im-share-btn="1"]')
+                    self.assertEqual(buttons.count(), int(result == "ok"))
         finally:
             page.close()
 

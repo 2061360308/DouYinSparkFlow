@@ -30,10 +30,6 @@
         </div>
       </div>
 
-      <div class="field">
-        <label class="label">消息模板</label>
-        <textarea v-model="config.message_template" class="input textarea" rows="4" placeholder="用回车换行，写入 .env 时自动转成 \n" @input="emitChange" />
-      </div>
     </div>
 
     <Notifications

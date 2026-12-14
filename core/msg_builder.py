@@ -1,18 +1,656 @@
-"""
-core/msg_builder.py
-解析消息模板构建具体发送的消息内容
+"""消息模板构建：Jinja2 原生语法 + 消息收集器。
+
+核心约定：
+- 普通文本 -> 文本消息
+- ``text(...)`` / ``image(...)`` / ``video(...)`` -> 消息函数，返回内部 marker
+- 其余 Jinja2 表达式/过滤器/{% if %} 用于条件、日期、一言、文本处理
+- 渲染后按 marker 切分，普通文本段自动成为文本消息
+
+兼容旧入口：``build_message()`` 仍只返回文本消息。
 """
 
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import secrets
+import tempfile
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from pathlib import Path
+from urllib.parse import urlparse
+
+import requests
+from jinja2 import ChainableUndefined
+from jinja2.sandbox import SandboxedEnvironment
+
+from app import paths
 from utils.config import get_config
 from utils.hitokoto import request_hitokoto
-from datetime import date
+from utils.logger import setup_logger
+
+logger = setup_logger("msg_builder", level=get_config().get("logLevel", "Info"))
+
+IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+CONTENT_TYPE_EXT = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+}
+DISALLOWED_FILTERS = {
+    "attr",
+    "pprint",
+    "tojson",
+    "safe",
+    "e",
+    "escape",
+    "forceescape",
+    "urlize",
+    "xmlattr",
+    "filesizeformat",
+    "random",
+}
+MAX_RANGE = 1000
+DEFAULT_MAX_MESSAGES = 5
+MAX_MESSAGES_UPPER = 20
+
+LUNAR_MONTHS = (
+    "",
+    "正月",
+    "二月",
+    "三月",
+    "四月",
+    "五月",
+    "六月",
+    "七月",
+    "八月",
+    "九月",
+    "十月",
+    "冬月",
+    "腊月",
+)
+_LUNAR_DIGITS = "一二三四五六七八九十"
+_WEEKDAYS = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
+
+
+@dataclass
+class TemplateMessage:
+    kind: str  # text | image | video | sticker
+    content: str = ""
+    path: str = ""
+    url: str = ""
+    video_type: str = ""
+    tags: list[str] = field(default_factory=list)
+    meta: dict = field(default_factory=dict)
+
+
+class MessageCollector:
+    """按上限收集消息；达到上限后消息函数不再产生实际动作。"""
+
+    def __init__(self, max_messages: int) -> None:
+        self.max_messages = max_messages
+        self.messages: list[TemplateMessage] = []
+        self.nonce = secrets.token_hex(8)
+        self._warned = False
+
+    def can_add(self) -> bool:
+        if len(self.messages) < self.max_messages:
+            return True
+        if not self._warned:
+            self._warned = True
+            logger.warning(f"[MSG] 消息数超过上限 {self.max_messages}，后续消息已跳过")
+        return False
+
+    def add(self, message: TemplateMessage) -> str:
+        if not self.can_add():
+            return ""
+        index = len(self.messages)
+        self.messages.append(message)
+        return f"\x00MSG:{index}:{self.nonce}\x00"
+
+    def message_at(self, index: int):
+        if 0 <= index < len(self.messages):
+            return self.messages[index]
+        return None
+
+
+def _safe_range(*args):
+    try:
+        values = range(*args)
+    except Exception:
+        logger.warning(f"[MSG] range 参数无效：{args}")
+        return []
+    if len(values) > MAX_RANGE:
+        logger.warning(f"[MSG] range 长度超过 {MAX_RANGE}，已截断")
+        values = range(values.start, values.start + values.step * MAX_RANGE, values.step)
+    return list(values)
+
+
+def _lunar_day_cn(day: int) -> str:
+    if day <= 10:
+        return "初" + ("十" if day == 10 else _LUNAR_DIGITS[day - 1])
+    if day < 20:
+        return "十" + _LUNAR_DIGITS[day - 11]
+    if day == 20:
+        return "二十"
+    if day < 30:
+        return "廿" + _LUNAR_DIGITS[day - 21]
+    return "三十"
+
+
+def _lunar_string(dt: datetime, style: str) -> str:
+    try:
+        from lunardate import LunarDate
+
+        lunar = LunarDate.from_solar_date(dt.year, dt.month, dt.day)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[MSG] 农历转换失败：{type(exc).__name__}: {exc}")
+        return "农历不可用"
+    leap = getattr(lunar, "is_leap_month", None)
+    if leap is None:
+        leap = getattr(lunar, "isLeapMonth", False)
+    leap = bool(leap)
+    month = int(lunar.month)
+    day = int(lunar.day)
+    year = int(lunar.year)
+    month_cn = LUNAR_MONTHS[month] if 0 < month < len(LUNAR_MONTHS) else f"{month}月"
+    chinese = f"农历{'闰' if leap else ''}{month_cn}{_lunar_day_cn(day)}"
+    numeric = f"农历{year}-{'闰' if leap else ''}{month:02d}-{day:02d}"
+    style = (style or "chinese").strip().lower()
+    if style == "numeric":
+        return numeric
+    if style == "both":
+        return f"{chinese}（{numeric}）"
+    return chinese
+
+
+def _now_impl(now_base=None, kind="date", format=None, tz=None,
+              lunar_style="chinese", offset_days=0) -> str:
+    tz_name = str(tz or os.getenv("TZ") or "").strip()
+    tzinfo = None
+    if tz_name:
+        try:
+            from zoneinfo import ZoneInfo
+
+            tzinfo = ZoneInfo(tz_name)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[MSG] 时区无效 {tz_name}：{type(exc).__name__}，使用本机时区")
+    base = now_base or datetime.now()
+    if tzinfo is not None:
+        base = base.astimezone(tzinfo) if base.tzinfo else base.replace(tzinfo=tzinfo)
+    try:
+        offset = int(offset_days or 0)
+    except (TypeError, ValueError):
+        offset = 0
+    dt = base + timedelta(days=offset)
+    kind = str(kind or "date").strip().lower()
+
+    if kind == "lunar":
+        return _lunar_string(dt, lunar_style)
+    if kind == "weekday":
+        if format:
+            return dt.strftime(str(format))
+        return _WEEKDAYS[dt.weekday()]
+    defaults = {
+        "date": "%Y-%m-%d",
+        "time": "%H:%M:%S",
+        "datetime": "%Y-%m-%d %H:%M:%S",
+    }
+    if kind in defaults:
+        return dt.strftime(str(format or defaults[kind]))
+    if kind == "year":
+        return str(dt.year)
+    if kind == "month":
+        return str(dt.month)
+    if kind == "day":
+        return str(dt.day)
+    if kind == "hour":
+        return str(dt.hour)
+    if kind == "minute":
+        return str(dt.minute)
+    if kind == "second":
+        return str(dt.second)
+    if kind == "timestamp":
+        return str(int(dt.timestamp()))
+    logger.warning(f"[MSG] now 不支持的类型 {kind}，回退 date")
+    return dt.strftime(str(format or defaults["date"]))
+
+
+def _hitokoto_impl(types=None, timeout=10) -> str:
+    try:
+        return request_hitokoto(types=types, timeout=timeout)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[MSG] 一言获取失败：{type(exc).__name__}: {exc}")
+        return "[error] 无法获取一言内容"
+
+
+def _cache_dir() -> Path:
+    target = paths.APP_DIR / "media_cache"
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def _cached_image(key: str) -> Path | None:
+    try:
+        cache_dir = _cache_dir()
+    except OSError as exc:
+        logger.warning(f"[MSG] 图片缓存目录不可用：{exc}")
+        return None
+    for suffix in IMAGE_SUFFIXES:
+        candidate = cache_dir / f"{key}{suffix}"
+        try:
+            if candidate.is_file() and candidate.stat().st_size > 0:
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _download_image(url: str, timeout=None, max_bytes=None) -> Path | None:
+    key = hashlib.sha256(url.encode("utf-8")).hexdigest()[:24]
+    cached = _cached_image(key)
+    if cached is not None:
+        return cached
+
+    try:
+        timeout_value = float(timeout if timeout is not None else os.getenv("IMAGE_DOWNLOAD_TIMEOUT", "10"))
+    except (TypeError, ValueError):
+        timeout_value = 10.0
+    try:
+        max_value = int(max_bytes if max_bytes is not None else os.getenv("IMAGE_MAX_BYTES", "10485760"))
+    except (TypeError, ValueError):
+        max_value = 10 * 1024 * 1024
+    max_value = max(1, max_value)
+
+    try:
+        cache_dir = _cache_dir()
+    except OSError as exc:
+        logger.warning(f"[MSG] 图片缓存目录不可用：{exc}")
+        return None
+    tmp_path = None
+    try:
+        with requests.get(
+            url,
+            stream=True,
+            timeout=timeout_value,
+            headers={"User-Agent": "DouyinSparkFlow/1.0"},
+        ) as response:
+            response.raise_for_status()
+            content_type = (response.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            suffix = CONTENT_TYPE_EXT.get(content_type)
+            if not suffix:
+                url_suffix = Path(urlparse(url).path).suffix.lower()
+                if url_suffix in IMAGE_SUFFIXES:
+                    suffix = ".jpg" if url_suffix == ".jpeg" else url_suffix
+            if not suffix:
+                logger.warning(f"[MSG] 网图类型不支持：{url}（Content-Type={content_type or '-'}）")
+                return None
+
+            length = response.headers.get("Content-Length")
+            if length:
+                try:
+                    if int(length) > max_value:
+                        logger.warning(f"[MSG] 网图超过大小上限：{url}")
+                        return None
+                except ValueError:
+                    pass
+
+            fd, tmp_name = tempfile.mkstemp(prefix=".img_", dir=cache_dir)
+            tmp_path = tmp_name
+            total = 0
+            with os.fdopen(fd, "wb") as fh:
+                for chunk in response.iter_content(64 * 1024):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > max_value:
+                        raise ValueError("exceeds max bytes")
+                    fh.write(chunk)
+                fh.flush()
+                os.fsync(fh.fileno())
+            final = cache_dir / f"{key}{suffix}"
+            os.replace(tmp_name, final)
+            logger.info(f"[MSG] 网图已缓存：{url} -> {final.name}")
+            return final
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[MSG] 网图下载失败：{url}（{type(exc).__name__}: {exc}）")
+        if tmp_path:
+            try:
+                Path(tmp_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+        return None
+
+
+def _resolve_local_image(raw: str) -> Path | None:
+    path = Path(raw).expanduser()
+    if path.is_absolute():
+        candidates = [path]
+    else:
+        candidates = [paths.APP_DIR / path, paths.ROOT_DIR / path]
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                return candidate.resolve()
+        except OSError:
+            continue
+    return None
+
+
+def _text_impl(collector: MessageCollector, content="", strip=True) -> str:
+    text = "" if content is None else str(content)
+    if strip:
+        text = text.strip()
+    if not text:
+        return ""
+    return collector.add(TemplateMessage(kind="text", content=text))
+
+
+def _image_impl(
+    collector: MessageCollector,
+    path="",
+    alt="",
+    timeout=None,
+    max_bytes=None,
+    download=True,
+) -> str:
+    if not collector.can_add():
+        return ""
+    raw = "" if path is None else str(path).strip()
+    if not raw:
+        logger.warning("[MSG] image 缺少 path")
+        return ""
+    parsed = urlparse(raw)
+    if parsed.scheme.lower() in ("http", "https"):
+        if not download:
+            return collector.add(
+                TemplateMessage(
+                    kind="image",
+                    url=raw,
+                    meta={"alt": str(alt or ""), "source": raw, "remote": True},
+                )
+            )
+        local = _download_image(raw, timeout=timeout, max_bytes=max_bytes)
+        if local is None:
+            return ""
+        return collector.add(
+            TemplateMessage(kind="image", path=str(local), meta={"alt": str(alt or ""), "source": raw})
+        )
+    local = _resolve_local_image(raw)
+    if local is None:
+        logger.warning(f"[MSG] 图片不存在：{raw}")
+        return ""
+    if local.suffix.lower() not in IMAGE_SUFFIXES:
+        logger.warning(f"[MSG] 图片后缀不支持：{local.suffix}")
+        return ""
+    return collector.add(
+        TemplateMessage(kind="image", path=str(local), meta={"alt": str(alt or ""), "source": raw})
+    )
+
+
+def _video_impl(collector: MessageCollector, url="", type="", tags=None, count=1) -> str:
+    if not collector.can_add():
+        return ""
+    video_url = "" if url is None else str(url).strip()
+    video_type = "" if type is None else str(type).strip()
+    if isinstance(tags, str):
+        tag_list = [item.strip() for item in re.split(r"[,，]", tags) if item.strip()]
+    elif isinstance(tags, (list, tuple, set)):
+        tag_list = [str(item).strip() for item in tags if str(item).strip()]
+    else:
+        tag_list = []
+    if not video_url and not video_type and not tag_list:
+        logger.warning("[MSG] video 至少需要 url 或 type/tags")
+        return ""
+    try:
+        count_value = max(1, min(10, int(count or 1)))
+    except (TypeError, ValueError):
+        count_value = 1
+    return collector.add(
+        TemplateMessage(
+            kind="video",
+            url=video_url,
+            video_type=video_type,
+            tags=tag_list,
+            meta={"count": count_value},
+        )
+    )
+
+
+def _sticker_impl(
+    collector: MessageCollector,
+    name="",
+    category="",
+    accessible_name="",
+    fallback_index=None,
+) -> str:
+    if not collector.can_add():
+        return ""
+    sticker_name = "" if name is None else str(name).strip()
+    if not sticker_name:
+        logger.warning("[MSG] sticker 缺少 name")
+        return ""
+    try:
+        fallback = None if fallback_index is None else int(fallback_index)
+    except (TypeError, ValueError):
+        fallback = None
+    return collector.add(
+        TemplateMessage(
+            kind="sticker",
+            content=sticker_name,
+            meta={
+                "category": str(category or ""),
+                "accessible_name": str(accessible_name or sticker_name),
+                "fallback_index": fallback,
+            },
+        )
+    )
+
+
+def _split_filter(value, sep=None, maxsplit=-1):
+    return str(value if value is not None else "").split(sep, maxsplit)
+
+
+def _match_filter(value, pattern, full=False, flags=0):
+    text = str(value if value is not None else "")
+    try:
+        return bool(re.fullmatch(pattern, text, flags) if full else re.search(pattern, text, flags))
+    except re.error as exc:
+        logger.warning(f"[MSG] 正则无效 {pattern!r}：{exc}")
+        return False
+
+
+def _regex_replace_filter(value, pattern, repl="", count=0):
+    text = str(value if value is not None else "")
+    try:
+        return re.sub(pattern, repl, text, count=count)
+    except re.error as exc:
+        logger.warning(f"[MSG] 正则无效 {pattern!r}：{exc}")
+        return text
+
+
+def _make_env(
+    collector: MessageCollector,
+    now_base=None,
+    download_images=True,
+    hitokoto_value=None,
+) -> SandboxedEnvironment:
+    env = SandboxedEnvironment(undefined=ChainableUndefined, autoescape=False)
+    env.globals.pop("lipsum", None)
+    env.globals["range"] = _safe_range
+
+    def now_fn(*args, **kwargs):
+        if args:
+            if "kind" in kwargs or "type" in kwargs:
+                raise TypeError("now() 的 type 只能传一次")
+            kwargs["kind"] = args[0]
+        if "type" in kwargs:
+            kwargs["kind"] = kwargs.pop("type")
+        try:
+            return _now_impl(now_base=now_base, **kwargs)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[MSG] now() 失败：{type(exc).__name__}: {exc}")
+            return ""
+
+    def hitokoto_fn(*args, **kwargs):
+        if hitokoto_value is not None:
+            return str(hitokoto_value)
+        if args:
+            if "types" in kwargs:
+                raise TypeError("hitokoto() 的 types 只能传一次")
+            kwargs["types"] = args[0]
+        return _hitokoto_impl(**kwargs)
+
+    def text_fn(content="", strip=True):
+        try:
+            return _text_impl(collector, content, strip)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[MSG] text() 失败：{type(exc).__name__}: {exc}")
+            return ""
+
+    def image_fn(path="", alt="", timeout=None, max_bytes=None):
+        try:
+            return _image_impl(
+                collector, path, alt, timeout, max_bytes, download=download_images
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[MSG] image() 失败：{type(exc).__name__}: {exc}")
+            return ""
+
+    def video_fn(url="", type="", tags=None, count=1):
+        try:
+            return _video_impl(collector, url, type, tags, count)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[MSG] video() 失败：{type(exc).__name__}: {exc}")
+            return ""
+
+    def sticker_fn(
+        name="",
+        category="",
+        accessible_name="",
+        fallback_index=None,
+    ):
+        try:
+            return _sticker_impl(
+                collector, name, category, accessible_name, fallback_index
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[MSG] sticker() 失败：{type(exc).__name__}: {exc}")
+            return ""
+
+    env.globals["now"] = now_fn
+    env.globals["hitokoto"] = hitokoto_fn
+    env.globals["text"] = text_fn
+    env.globals["image"] = image_fn
+    env.globals["video"] = video_fn
+    env.globals["sticker"] = sticker_fn
+
+    for name in DISALLOWED_FILTERS:
+        env.filters.pop(name, None)
+    env.filters["split"] = _split_filter
+    env.filters["match"] = _match_filter
+    env.filters["regex_replace"] = _regex_replace_filter
+    return env
+
+
+def _split_rendered(rendered: str, collector: MessageCollector) -> list[TemplateMessage]:
+    marker_re = re.compile(r"\x00MSG:(\d+):" + re.escape(collector.nonce) + r"\x00")
+    parts = marker_re.split(rendered)
+    ordered: list[TemplateMessage] = []
+    for index in range(0, len(parts), 2):
+        text = parts[index]
+        if text.strip():
+            ordered.append(TemplateMessage(kind="text", content=text.strip()))
+        if index + 1 < len(parts):
+            try:
+                message_index = int(parts[index + 1])
+            except ValueError:
+                continue
+            message = collector.message_at(message_index)
+            if message is not None:
+                ordered.append(message)
+    return ordered
+
+
+def _max_messages(max_messages=None) -> int:
+    if max_messages is None:
+        try:
+            max_messages = int(os.getenv("MESSAGE_MAX_COUNT", str(DEFAULT_MAX_MESSAGES)))
+        except (TypeError, ValueError):
+            max_messages = DEFAULT_MAX_MESSAGES
+    return max(1, min(MAX_MESSAGES_UPPER, int(max_messages)))
+
+
+def _fallback_messages(
+    template: str,
+    max_messages: int,
+    hitokoto_value=None,
+) -> list[TemplateMessage]:
+    text = re.sub(r"\{%.*?%\}", "", template, flags=re.S)
+    text = re.sub(r"\{\{.*?\}\}", "", text, flags=re.S)
+    value = _hitokoto_impl() if hitokoto_value is None else str(hitokoto_value)
+    text = text.replace("[API]", value)
+    text = text.strip()
+    if not text:
+        text = "续火花"
+    return [TemplateMessage(kind="text", content=text)][:max_messages]
+
+
+def build_messages(
+    template=None,
+    context=None,
+    now=None,
+    max_messages=None,
+    download_images=True,
+    hitokoto_value=None,
+) -> list[TemplateMessage]:
+    """渲染模板为消息列表。
+
+    template 为空时使用配置的 MESSAGE_TEMPLATE。
+    context 可提供 friend/remark/nickname/uid/unique_id 等变量。
+    now 可注入固定时间，便于测试。
+    """
+    config = get_config()
+    original = template if template is not None else config.get("messageTemplate", "续火花")
+    original = str(original or "").replace("\\r\\n", "\\n").replace("\r\n", "\n")
+    source = original.replace("[API]", "{{ hitokoto() }}")
+    limit = _max_messages(max_messages)
+    collector = MessageCollector(limit)
+    env = _make_env(
+        collector,
+        now_base=now,
+        download_images=download_images,
+        hitokoto_value=hitokoto_value,
+    )
+    ctx = dict(context or {})
+    try:
+        rendered = env.from_string(source).render(**ctx)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[MSG] 模板解析失败，回退纯文本：{type(exc).__name__}: {exc}")
+        return _fallback_messages(original, limit, hitokoto_value=hitokoto_value)
+    messages = _split_rendered(rendered, collector)
+    if len(messages) > limit:
+        logger.warning(f"[MSG] 消息数超过上限 {limit}，已截取前 {limit} 条")
+        messages = messages[:limit]
+    return messages
+
+
+def build_message() -> str:
+    """兼容旧入口：只返回文本消息；图片/视频会被忽略并告警。"""
+    messages = build_messages()
+    text_parts = [message.content for message in messages if message.kind == "text" and message.content]
+    media = [message for message in messages if message.kind != "text"]
+    if media:
+        logger.warning(f"[MSG] build_message 忽略 {len(media)} 条图片/视频消息")
+    return "\n".join(text_parts).strip()
 
 
 def build_message_with_openai() -> str:
     """通过 OpenAI 接口生成不超过 20 字的续火花消息。"""
     from openai import OpenAI
-
-    import os
 
     config = get_config()
     openai_config = config.get("openai", {})
@@ -20,10 +658,9 @@ def build_message_with_openai() -> str:
     model = openai_config.get("model", "MiniMax-M2.7")
 
     if not api_key:
-        return get_config().get("messageTemplate", "续火花")
+        return build_message()
 
     client = OpenAI(api_key=api_key)
-
     response = client.chat.completions.create(
         model=model,
         messages=[
@@ -35,24 +672,5 @@ def build_message_with_openai() -> str:
         ],
         extra_body={"reasoning_split": True},
     )
-
     print(response)
-
     return response.choices[0].message.content.strip()
-
-
-def build_message() -> str:
-    message = get_config().get("messageTemplate", "续火花")
-    # 换行归一，两种 CRLF 都收成真 \n：
-    #   ① 字面 \r\n（反斜杠+r+反斜杠+n 四字符）→ 字面 \n：手写 .env 可能是这样，
-    #      不收的话下游会漏下一个裸露的 \r 打进草稿。
-    #   ② 真 CRLF（U+000D U+000A）→ 真 \n：第三方内容（一言）可能带进来。
-    # 两条规则作用在互不相交的字符集上（字面串里没有真的 CR/LF），顺序无所谓。
-    # 只做这两步：不再额外 replace("\r","\n")，否则会把「字面 \r + 真换行」
-    # 这类组合也改掉，而那可能是作者的本意。
-    message = message.replace("\\r\\n", "\\n").replace("\r\n", "\n")
-    if "[API]" in message:
-        api_content = request_hitokoto()
-        message = message.replace("[API]", api_content)
-
-    return message.strip()

@@ -89,6 +89,46 @@ EDITOR_CANDIDATES = (
     '.messageEditorimChatEditorContainer',
 )
 
+# 搜索框 fallback（参考 douyin-auto-fire 的 DouyinChat.open_target）
+SEARCH_INPUTS = (
+    'input[placeholder*="搜索"]',
+    'input[placeholder="搜索"]',
+    '[role="textbox"][placeholder*="搜索"]',
+    'input[aria-label*="搜索"]',
+    '[role="textbox"][aria-label*="搜索"]',
+)
+SEARCH_ITEM_BOXES = (
+    '[class*="SearchPanelitembox"]',
+    '[class*="SearchPanelitem-box"]',
+    '[class*="SearchPanelitem_box"]',
+)
+SEARCH_NAME_SELECTORS = (
+    '[class*="SearchPanelitemtitle"]',
+    '[class*="SearchPanelitemTitle"]',
+    '[class*="SearchPanelitem_title"]',
+    '[class*="SearchPanelitem-title"]',
+    '[class*="SearchPanelitemname"]',
+    '[class*="SearchPanelitemName"]',
+    '[class*="SearchPanelitem_name"]',
+    '[class*="SearchPanelitem-name"]',
+)
+SEARCH_CHAT_BUTTONS = (
+    '[class*="SearchPanelitemchat_btn"]',
+)
+SEARCH_ROW_SELECTORS = (
+    '[data-e2e="conversation-item"]',
+    '[class*="conversationConversationItem"]',
+    '[class*="conversation-item"]',
+    '[class*="ConversationItem"]',
+)
+SEARCH_ROW_TITLE_SELECTORS = (
+    '.conversationConversationItemtitle',
+    '[class*="ConversationItemtitle"]',
+    '[class*="ConversationItemTitle"]',
+    '[class*="conversation-item-title"]',
+    '[class*="conversation-item-Title"]',
+)
+
 # ===========================================================================
 # 二、页面内执行表达式（page.evaluate 直接跑，返回结构化结果）
 # ===========================================================================
@@ -783,6 +823,41 @@ def _norm(s):
 norm = _norm
 
 
+def _group_name_matches(actual: str, expected: str) -> bool:
+    """群名带人数后缀时匹配：``4161(7)`` / ``4161（7）`` ↔ ``4161``。"""
+    text = (actual or "").strip()
+    m = re.fullmatch(r"(.+?)\s*[（(]\d+[)）]\s*$", text)
+    return bool(m and _norm(m.group(1)) == _norm(expected))
+
+
+def _first_visible(page, selectors):
+    for selector in selectors:
+        try:
+            loc = page.locator(selector).first
+            if loc.count() and loc.is_visible():
+                return loc
+        except Exception:
+            continue
+    return None
+
+
+def _safe_click(locator) -> bool:
+    """优先真实点击；页面吞 trusted 事件时退回 JS 合成点击。"""
+    if locator is None:
+        return False
+    try:
+        if locator.count() and locator.is_visible():
+            locator.click(force=True)
+            return True
+    except Exception:
+        pass
+    try:
+        locator.evaluate("el => el.click()")
+        return True
+    except Exception:
+        return False
+
+
 def split_message_lines(text):
     """把消息正文断成「要逐行键入」的段列表。两种换行都认。
 
@@ -1101,13 +1176,14 @@ class DouyinIM:
 
     def __init__(self, page, url=CHAT_URL, timeout=90.0, max_steps=200,
                  settle_ms=800, ready_timeout=30.0, wait_until="domcontentloaded",
-                 auto_goto=True):
+                 auto_goto=True, search_fallback=True):
         self.page = page
         self.url = url
         self.timeout = timeout              # 扫描总预算（秒）
         self.max_steps = max_steps          # 滚动步数硬上限
         self.settle_ms = settle_ms          # 资料静默窗（毫秒）
         self.ready_timeout = ready_timeout  # 门禁等待上限（秒）
+        self.search_fallback = bool(search_fallback)  # 主列表找不到时用搜索框兜底
 
         self._state = None                  # 就绪结果缓存
         self._callbacks = []
@@ -1336,7 +1412,35 @@ class DouyinIM:
             if self._walk_stat["stopped"] == "all-found":
                 break
 
+        # 主列表扫完仍有目标没找到：用搜索框兜底（折叠组/陌生人组/不在列表）
+        search_attempted = []
+        search_found = []
+        if self.search_fallback and pending:
+            logger.info(f"[SEARCH] 主列表仍有 {len(pending)} 个目标，尝试搜索框兜底")
+            for target in list(pending.values()):
+                key = _norm(target)
+                if not key:
+                    continue
+                search_attempted.append(target)
+                hit = self.search_and_select(target)
+                if not hit:
+                    logger.warning(f"[SEARCH] ⚠️ 搜索框也没找到：{target}")
+                    continue
+                pending.pop(key, None)
+                found[key] = hit
+                search_found.append(target)
+                logger.info(f"[SEARCH] ✅ 搜索命中 {target} conv_id={hit.get('conv_id') or '-'}")
+                yield hit
+
         self._finish_scan(found, list(pending.values()))
+        if self.last_scan is not None:
+            self.last_scan["search_fallback"] = {
+                "attempted": search_attempted,
+                "found": search_found,
+            }
+            if search_attempted:
+                note = self.last_scan.get("note") or ""
+                self.last_scan["note"] = (note + "；已尝试搜索框兜底").strip("；")
 
     # ------------------------------------------------------------ 滚动骨架
 
@@ -1472,6 +1576,177 @@ class DouyinIM:
                 logger.warning(f"        {url} → {err}")
             if len(self.mon.errors) > 5:
                 logger.warning(f"        …另有 {len(self.mon.errors) - 5} 条")
+
+    # ------------------------------------------------------------ 搜索框兜底
+    def _search_set_input(self, target: str) -> bool:
+        search = _first_visible(self.page, SEARCH_INPUTS)
+        if search is None:
+            logger.warning("[SEARCH] 找不到搜索输入框")
+            return False
+        try:
+            search.click()
+        except Exception:
+            pass
+        try:
+            search.fill("")
+        except Exception:
+            try:
+                search.evaluate(
+                    "el => { el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); }"
+                )
+            except Exception:
+                pass
+        self._snooze(600, "搜索框清空")
+        try:
+            search.fill(target)
+        except Exception:
+            try:
+                search.evaluate(
+                    """(el, value) => {
+                        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+                        setter.call(el, value);
+                        el.dispatchEvent(new Event('input', { bubbles: true }));
+                    }""",
+                    target,
+                )
+            except Exception:
+                logger.warning("[SEARCH] 搜索框输入失败")
+                return False
+        self._snooze(1500, "等待搜索结果")
+        return True
+
+    def _search_visible_items(self):
+        for selector in SEARCH_ITEM_BOXES:
+            try:
+                loc = self.page.locator(selector)
+                count = loc.count()
+                if not count:
+                    continue
+                items = []
+                for index in range(count):
+                    item = loc.nth(index)
+                    try:
+                        if item.is_visible():
+                            items.append(item)
+                    except Exception:
+                        continue
+                if items:
+                    return items
+            except Exception:
+                continue
+        return []
+
+    def _search_name_text(self, item) -> str:
+        for selector in SEARCH_NAME_SELECTORS:
+            try:
+                loc = item.locator(selector).first
+                if loc.count() and loc.is_visible():
+                    return (loc.inner_text() or "").strip()
+            except Exception:
+                continue
+        try:
+            return (item.inner_text() or "").strip()
+        except Exception:
+            return ""
+
+    def _search_open_item(self, item, target: str) -> bool:
+        button = None
+        for selector in SEARCH_CHAT_BUTTONS:
+            try:
+                loc = item.locator(selector).first
+                if loc.count() and loc.is_visible():
+                    button = loc
+                    break
+            except Exception:
+                continue
+        if not _safe_click(button if button is not None else item):
+            return False
+        self._snooze(900, "等待打开搜索结果")
+        if self._editor() is None:
+            return False
+        cur = self._current_conv() or {}
+        title = (cur.get("title") or "").strip()
+        if not title:
+            return True
+        if _norm(title) == _norm(target) or _group_name_matches(title, target):
+            return True
+        return bool(_norm(target) and _norm(target) in _norm(title))
+
+    def _search_hit(self, target: str) -> dict:
+        cur = self._current_conv() or {}
+        hit = {
+            "conv_id": cur.get("convId"),
+            "display": target,
+            "title": target,
+            "remark": None,
+            "nickname": None,
+            "douyin_id": "",
+            "uid": cur.get("uid"),
+            "sec_uid": cur.get("secUid"),
+            "is_group": None,
+            "matched_by": "search",
+        }
+
+        def reselect():
+            return bool(self.search_and_select(target))
+
+        hit["reselect"] = reselect
+        return hit
+
+    def search_and_select(self, target: str):
+        """主列表找不到时，用搜索框查找并打开目标。成功返回 hit，失败返回 None。"""
+        target = (target or "").strip()
+        if not target:
+            return None
+        try:
+            if not self._search_set_input(target):
+                return None
+            items = self._search_visible_items()
+            # 第一阶段：精确好友名优先于「同名群(7)」
+            for item in items:
+                name = self._search_name_text(item)
+                if name and _norm(name) == _norm(target):
+                    if self._search_open_item(item, target):
+                        logger.info(f"[SEARCH] ✅ 精确命中 {name}")
+                        return self._search_hit(target)
+            # 第二阶段：群名带人数后缀
+            for item in items:
+                name = self._search_name_text(item)
+                if name and _group_name_matches(name, target):
+                    if self._search_open_item(item, target):
+                        logger.info(f"[SEARCH] ✅ 群后缀命中 {name}")
+                        return self._search_hit(target)
+            # 回退：会话列表行按精确标题/群后缀
+            for selector in SEARCH_ROW_SELECTORS:
+                try:
+                    rows = self.page.locator(selector)
+                    for index in range(rows.count()):
+                        row = rows.nth(index)
+                        try:
+                            if not row.is_visible():
+                                continue
+                        except Exception:
+                            continue
+                        title_loc = _first_visible(row, SEARCH_ROW_TITLE_SELECTORS)
+                        title = (
+                            title_loc.inner_text() if title_loc is not None else row.inner_text()
+                        ) or ""
+                        if _norm(title) == _norm(target) or _group_name_matches(title, target):
+                            if _safe_click(row):
+                                self._snooze(700, "等待打开会话")
+                                if self._editor() is not None:
+                                    logger.info(f"[SEARCH] ✅ 会话行命中 {title.strip()}")
+                                    return self._search_hit(target)
+                except Exception:
+                    continue
+            return None
+        finally:
+            try:
+                search = _first_visible(self.page, SEARCH_INPUTS)
+                if search is not None:
+                    search.fill("")
+            except Exception:
+                pass
 
     def iter_conversations(self):
         """从头滚到尾，逐个产出全部会话（任务二：采集会话）。
@@ -2083,6 +2358,40 @@ class DouyinIM:
         return {"ok": bool(http or dom), "http": http, "dom": dom}
 
     # -------------------------------------------------------------- 其它
+
+    # -- 供 core/im_sender.py 使用的同步公共接口 ---------------------------
+    def snapshot_send_state(self):
+        """返回发送前快照：(HTTP 回执条数, DOM 消息状态)。"""
+        return len(self.mon.sends), self._msg_state()
+
+    def trigger_send(self):
+        """按当前输入模式点击发送（真实点击或 JS 合成）。"""
+        return self._js_click_send() if self._input_mode() == "synth" else self._click_send()
+
+    def wait_receipt(self, sends_before, msg_before, text="", timeout=20.0):
+        """公开的发送回执等待（HTTP 权威 + DOM 兜底）。"""
+        return self._wait_receipt(sends_before, msg_before, text, timeout)
+
+    def current_conversation(self):
+        return self._current_conv() or {}
+
+    def editor(self):
+        return self._editor()
+
+    def send_image(self, image_path, timeout=20.0):
+        from core.im_sender import send_image
+
+        return send_image(self, image_path, timeout=timeout)
+
+    def send_sticker(self, sticker, timeout=20.0):
+        from core.im_sender import send_sticker
+
+        return send_sticker(self, sticker, timeout=timeout)
+
+    def share_video_to_friend(self, video_url, friend_name, timeout=30.0, *, source=""):
+        from core.im_sender import share_video_to_friend
+
+        return share_video_to_friend(self, video_url, friend_name, timeout=timeout, source=source)
 
     def fold_groups(self):
         """折叠组 / 陌生人组是独立容器，主容器扫不到。这里列出它们的条目数，

@@ -210,10 +210,13 @@ jobs:
             --hidden-import geoip2.database `
             --hidden-import maxminddb `
             --hidden-import socksio `
+            --hidden-import core.emoji `
+            --hidden-import core.template_model `
             --collect-all cloakbrowser `
             --collect-all playwright `
             --collect-all dotenv `
             --add-data "app\web\dist;app\web\dist" `
+            --add-data "core\emoji;core\emoji" `
             "main.py"
 
       - name: 把两个分发物放到 exe 同级
@@ -337,10 +340,13 @@ jobs:
             --hidden-import geoip2.database \
             --hidden-import maxminddb \
             --hidden-import socksio \
+            --hidden-import core.emoji \
+            --hidden-import core.template_model \
             --collect-all cloakbrowser \
             --collect-all playwright \
             --collect-all dotenv \
             --add-data "app/web/dist:app/web/dist" \
+            --add-data "core/emoji:core/emoji" \
             "main.py"
 
       - name: 打包成 deb

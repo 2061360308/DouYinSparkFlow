@@ -3,7 +3,8 @@ from datetime import datetime
 
 from utils.logger import setup_logger
 from utils.config import get_config, get_userData
-from core.msg_builder import build_message
+from core.im_sender import Sticker
+from core.msg_builder import build_messages
 from core.browser import get_browser
 from core.douyin_im import DouyinIM, STATUS_READY, JS_LOGIN_DOM, norm
 from core.session_store import SessionStore, capture_state
@@ -12,6 +13,57 @@ from core.session_store import SessionStore, capture_state
 config = get_config()
 userData = get_userData()
 logger = setup_logger(level=config.get("logLevel", "Info"))
+
+
+def _friend_context(friend, account_unique_id: str) -> dict:
+    return {
+        "friend": friend.get("display") or "",
+        "remark": friend.get("remark") or "",
+        "nickname": friend.get("nickname") or "",
+        "douyin_id": friend.get("douyin_id") or "",
+        "uid": friend.get("uid") or "",
+        "account_unique_id": account_unique_id,
+        "unique_id": account_unique_id,
+    }
+
+
+def _send_one(im, friend, message) -> dict:
+    if message.kind == "text":
+        if not message.content:
+            return {"ok": False, "safe_to_retry": False, "reason": "文本消息为空"}
+        return im.type_and_send(friend, message.content)
+    if message.kind == "image":
+        if not message.path:
+            return {"ok": False, "safe_to_retry": False, "reason": "图片路径为空"}
+        return im.send_image(message.path)
+    if message.kind == "video":
+        recipient = friend.get("display") or ""
+        if message.url:
+            return im.share_video_to_friend(message.url, recipient)
+        if message.video_type not in ("hot", "liked"):
+            return {"ok": False, "safe_to_retry": False, "reason": "请指定视频链接或选择热门视频、我的喜欢"}
+        return im.share_video_to_friend("", recipient, source=message.video_type)
+    if message.kind == "sticker":
+        return im.send_sticker(
+            Sticker(
+                message.content,
+                category=str(message.meta.get("category") or "") or None,
+                accessible_name=str(message.meta.get("accessible_name") or "") or None,
+                fallback_index=message.meta.get("fallback_index"),
+            )
+        )
+    return {"ok": False, "safe_to_retry": False, "reason": f"未知消息类型：{message.kind}"}
+
+
+def _send_with_retry(im, friend, message) -> dict:
+    result = _send_one(im, friend, message)
+    if not result.get("ok") and result.get("safe_to_retry") is True:
+        try:
+            if friend.get("reselect") and friend["reselect"]():
+                result = _send_one(im, friend, message)
+        except Exception:
+            logger.warning(traceback.format_exc())
+    return result
 
 
 def do_user_task(browser, username, cookies, targets, unique_id='', fingerprint=''):
@@ -81,34 +133,48 @@ def do_user_task(browser, username, cookies, targets, unique_id='', fingerprint=
         # 生成器：yield 出来的那一刻，对应好友的会话已经被选中
         for friend in im.iter_find_and_select(targets):
             logger.debug(f"账号 {username} 已选中好友 {friend['display']}，准备发送")
-            message = build_message()
-            r = im.type_and_send(friend, message)
-            if not r["ok"] and r.get("safe_to_retry") is True:
+            messages = build_messages(context=_friend_context(friend, unique_id))
+            if not messages:
                 logger.warning(
-                    f"账号 {username} → {friend['display']} 发送前失败，重试一次"
+                    f"账号 {username} → {friend['display']} 消息模板没有生成可发送内容"
                 )
-                try:
-                    if friend.get("reselect") and friend["reselect"]():
-                        r = im.type_and_send(friend, message)
-                except Exception:
-                    logger.warning(traceback.format_exc())
-            if r["ok"]:
-                sent_ok += 1
-                logger.info(
-                    f"账号 {username} → {friend['display']} 发送成功"
-                    f"（{r.get('via')} message_id={r.get('message_id') or '-'}）"
-                )
-            elif r.get("delivery_state") == "uncertain":
-                uncertain.append(friend["display"])
-                logger.warning(
-                    f"账号 {username} → {friend['display']} 发送结果待确认，"
-                    f"为避免重复未自动重试，请检查聊天记录：{r.get('reason') or ''}"
-                )
-            else:
                 sent_fail += 1
-                logger.warning(
-                    f"账号 {username} → {friend['display']} 发送失败：{r.get('reason') or ''}"
-                )
+                page.wait_for_timeout(800)
+                continue
+
+            friend_failed = False
+            friend_uncertain = False
+            for index, message in enumerate(messages, start=1):
+                r = _send_with_retry(im, friend, message)
+                if r.get("ok"):
+                    logger.info(
+                        f"账号 {username} → {friend['display']} 第 {index}/{len(messages)} 条"
+                        f"发送成功（{message.kind} {r.get('via') or '-'} "
+                        f"message_id={r.get('message_id') or '-'}）"
+                    )
+                elif r.get("delivery_state") == "uncertain":
+                    friend_uncertain = True
+                    logger.warning(
+                        f"账号 {username} → {friend['display']} 第 {index}/{len(messages)} 条"
+                        f"发送结果待确认（{message.kind}），为避免重复未自动重试："
+                        f"{r.get('reason') or ''}"
+                    )
+                    break
+                else:
+                    friend_failed = True
+                    logger.warning(
+                        f"账号 {username} → {friend['display']} 第 {index}/{len(messages)} 条"
+                        f"发送失败（{message.kind}）：{r.get('reason') or ''}"
+                    )
+                    break
+                page.wait_for_timeout(500)
+
+            if friend_failed:
+                sent_fail += 1
+            elif friend_uncertain:
+                uncertain.append(friend["display"])
+            else:
+                sent_ok += 1
             # 发送完让列表状态落定，再继续滚动（发送会把该会话移到顶部）
             page.wait_for_timeout(800)
 
