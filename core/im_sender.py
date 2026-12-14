@@ -39,6 +39,18 @@ IMAGE_INPUTS = (
     'input[type="file"]',
 )
 
+# 选择文件后弹出的「发送给 XX」确认弹窗（图片/文件通用），需点里面的“发送”按钮才真正发出
+FILE_SEND_MODAL = '.MsgInputSendFileModalbox'
+FILE_SEND_CONFIRM_BTNS = (
+    '.MsgInputSendFileModalbtnSure',
+    'button[data-apm-action="发送"]',
+    '[class*="SendFileModal"] [class*="btnSure"]',
+)
+FILE_SEND_CANCEL_BTNS = (
+    '.MsgInputSendFileModalbtnCancle',
+    'button[data-apm-action="取消"]',
+)
+
 STICKER_BUTTONS = (
     'svg.messageMsgInputiconAction',
     'button[aria-label*="表情"]',
@@ -46,7 +58,11 @@ STICKER_BUTTONS = (
     '[title*="表情"]',
 )
 STICKER_PANELS = (
+    # 真实面板容器：<div class="componentsemojiemojiPanel"><div class="componentsemojitabPanel">…表情项…
     '.componentsemojiemojiPanel',
+    '.componentsemojitabPanel',
+    '[class*="componentsemoji"]',
+    '[class*="emojitab"]',
     '[class*="emojiPanel"]',
     '[role="dialog"]',
     '[class*="sticker"]',
@@ -138,6 +154,11 @@ def _css_escape(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
+def _norm_label(value) -> str:
+    """去掉空白与零宽字符后比对表情名（desc 里可能带隐藏字符）。"""
+    return re.sub(r"[\u200b\u200c\u200d\ufeff\s]+", "", str(value or ""))
+
+
 def _sticker_resource_key(item) -> str:
     try:
         src = item.get_attribute("src")
@@ -150,6 +171,29 @@ def _sticker_resource_key(item) -> str:
     if not src:
         return ""
     return urlsplit(src).path.rsplit("/", 1)[-1]
+
+
+def _matched_panel_selector(page) -> str:
+    """返回当前可见表情面板命中的 selector（用于后续判断面板是否已关闭）。"""
+    for selector in STICKER_PANELS:
+        try:
+            loc = page.locator(selector).first
+            if loc.count() and loc.is_visible():
+                return selector
+        except Exception:
+            continue
+    return ""
+
+
+def _panel_closed(im, panel_selector: str) -> bool:
+    """表情面板是否已消失/不可见。表情点击即发后面板会自动关闭，可作为弱信号。"""
+    if not panel_selector:
+        return False
+    try:
+        loc = im.page.locator(panel_selector).first
+        return not (loc.count() and loc.is_visible())
+    except Exception:
+        return False
 
 
 def _restore_composer(im) -> None:
@@ -167,15 +211,25 @@ def _restore_composer(im) -> None:
         pass
 
 
-def _wait_media_state(im, sends_before: int, msg_before: dict, resource_key: str, timeout: float) -> dict:
+def _wait_media_state(
+    im,
+    sends_before: int,
+    msg_before: dict,
+    resource_key: str,
+    timeout: float,
+    panel_selector: str = "",
+) -> dict:
     """等待媒体消息进入终态。
 
     返回 {ok, via, reason}；HTTP 回执优先，DOM/资源 key 补位。
+    动态表情点击即发送、面板自动关闭，因此额外提供 panel_selector：
+    在 HTTP/DOM 都判不出时，用「面板已关闭」作为成功的弱信号。
     """
     deadline = time.time() + timeout
     http = None
     stable_since = None
     last_reason = "等待发送结果超时"
+    panel_closed_since = None
     while time.time() < deadline:
         if http is None:
             for rec in im.mon.sends[sends_before:]:
@@ -193,6 +247,8 @@ def _wait_media_state(im, sends_before: int, msg_before: dict, resource_key: str
             int(state.get("count") or 0) > int(msg_before.get("count") or 0)
             and bool(state.get("lastFromMe"))
         )
+        # 资源匹配放宽：强匹配（basename 出现在新气泡 img）优先；发送后表情
+        # src 常换域名/重新签名，所以退化为「新气泡里出现了图片」即可。
         resource_ok = True
         if resource_key:
             srcs = state.get("imgSrcs") or []
@@ -220,6 +276,18 @@ def _wait_media_state(im, sends_before: int, msg_before: dict, resource_key: str
             stable_since = None
             if state.get("pending"):
                 last_reason = "发送中（页面显示转圈）"
+
+        # 弱信号：表情面板在点击后自动关闭 = 已发出。要求关闭后稳定 0.5s，
+        # 期间若出现失败标记则否决；仅当没有 pending 时生效。
+        if panel_selector:
+            if _panel_closed(im, panel_selector):
+                if panel_closed_since is None:
+                    panel_closed_since = time.time()
+                elif time.time() - panel_closed_since >= 0.5 and not state.get("pending"):
+                    return {"ok": True, "via": "panel-closed", "reason": ""}
+            else:
+                panel_closed_since = None
+
         im.page.wait_for_timeout(200)
     if http:
         return {"ok": True, "via": "http", "reason": ""}
@@ -249,23 +317,69 @@ def send_image(im: "DouyinIM", image_path, timeout: float = 20.0) -> dict:
         file_input.set_input_files(str(path))
     except Exception as exc:
         return _make_result(False, False, reason=f"图片写入失败：{exc}")
-    # 等上传/预览把发送按钮点亮；最多 10s，避免固定 sleep 不够
+
+    # 选择文件后抖音可能弹出「发送给 XX」确认弹窗（.MsgInputSendFileModalbox），
+    # 必须点弹窗里的「发送」按钮才真正发出；也可能直接走预览+发送按钮。
+    # 两者谁先出现就走谁，避免无谓固定等待。
+    modal = False
+    ready = False
     deadline = time.time() + 10
     while time.time() < deadline:
         try:
-            btn = im.page.locator(SEL_SEND_BTN_READY).first
-            if btn.count() and btn.is_visible():
+            if im.page.locator(FILE_SEND_MODAL).count():
+                modal = True
                 break
         except Exception:
             pass
-        im.page.wait_for_timeout(200)
-    im.page.wait_for_timeout(300)
+        try:
+            btn = im.page.locator(SEL_SEND_BTN_READY).first
+            if btn.count() and btn.is_visible():
+                ready = True
+                break
+        except Exception:
+            pass
+        im.page.wait_for_timeout(150)
+    # 再给弹窗一点呈现时间：若发送按钮已就绪但弹窗稍后出现，优先按弹窗处理
+    if ready and not modal:
+        for _ in range(6):
+            try:
+                if im.page.locator(FILE_SEND_MODAL).count():
+                    modal = True
+                    break
+            except Exception:
+                pass
+            im.page.wait_for_timeout(100)
 
     attempted = True
-    try:
-        im.trigger_send()
-    except Exception as exc:
-        return _make_result(False, attempted, reason=f"触发发送失败：{exc}")
+    if modal:
+        clicked = False
+        for selector in FILE_SEND_CONFIRM_BTNS:
+            try:
+                btn = im.page.locator(selector).first
+                if btn.count() and btn.is_visible():
+                    _safe_click(btn)
+                    clicked = True
+                    break
+            except Exception:
+                continue
+        if not clicked:
+            # 弹窗在但找不到发送按钮：先取消弹窗，避免它卡住后续流程
+            for selector in FILE_SEND_CANCEL_BTNS:
+                try:
+                    btn = im.page.locator(selector).first
+                    if btn.count() and btn.is_visible():
+                        _safe_click(btn)
+                        break
+                except Exception:
+                    continue
+            return _make_result(False, attempted, reason="图片确认弹窗里找不到发送按钮")
+    else:
+        im.page.wait_for_timeout(300)
+        try:
+            im.trigger_send()
+        except Exception as exc:
+            return _make_result(False, attempted, reason=f"触发发送失败：{exc}")
+
     result = _wait_media_state(im, sends_before, msg_before, "", timeout)
     logger.info(
         f"[IMAGE] {path.name} -> {'成功' if result['ok'] else '未确认'}"
@@ -274,43 +388,183 @@ def send_image(im: "DouyinIM", image_path, timeout: float = 20.0) -> dict:
     return _make_result(result["ok"], attempted, via=result.get("via", ""), reason=result.get("reason", ""))
 
 
-def _find_sticker_item(panel, sticker: Sticker):
+def _find_sticker_item(panel, sticker: Sticker, page=None):
     name = sticker.accessible_name or sticker.name
-    try:
-        candidates = panel.locator(".emojiEmojiItememojiItem").filter(has_text=name)
-        count = candidates.count()
-        for index in range(count):
-            item = candidates.nth(index)
-            desc = item.locator(".emojiEmojiItememojiItemDesc")
-            try:
-                if desc.count() and (desc.first.inner_text() or "").strip() == name:
-                    return item
-            except Exception:
-                continue
-    except Exception:
-        pass
-    selectors = (
-        lambda: panel.get_by_role("img", name=name, exact=True),
-        lambda: panel.get_by_role("button", name=name, exact=True),
-        lambda: panel.locator(f'[aria-label="{_css_escape(name)}"]'),
-        lambda: panel.locator(f'[title="{_css_escape(name)}"]'),
-        lambda: panel.locator(f'[alt="{_css_escape(name)}"]'),
-    )
-    for factory in selectors:
+    # 真实 DOM：
+    #   <div class="emojiEmojiItememojiItem" tabindex="0" ...>   ← 可点击项
+    #     <div class="emojiEmojiItemimgBox"><img .../></div>
+    #     <div class="emojiEmojiItememojiItemDesc">续火花</div>  ← 名字在这里
+    # 必须点外层 emojiEmojiItememojiItem，点内部 img 不会触发发送。
+    # 面板 scoping 可能命中错误容器（class 不符），所以额外在整页兜底搜索。
+    scopes = []
+    if panel is not None:
+        scopes.append(panel)
+    if page is not None:
+        scopes.append(page)
+
+    for scope in scopes:
         try:
-            loc = factory().first
-            if loc.count() and loc.is_visible():
-                return loc
+            candidates = scope.locator(".emojiEmojiItememojiItem")
+            count = candidates.count()
+            for index in range(count):
+                item = candidates.nth(index)
+                desc = item.locator(".emojiEmojiItememojiItemDesc")
+                try:
+                    if desc.count() and _norm_label(desc.first.inner_text()) == _norm_label(name):
+                        return item
+                except Exception:
+                    continue
         except Exception:
             continue
+
+    # 退路：按 aria/title/alt 文本匹配，但命中内部 img 时上溯到外层可点击项。
+    for scope in scopes:
+        selectors = (
+            lambda: scope.get_by_role("img", name=name, exact=True),
+            lambda: scope.get_by_role("button", name=name, exact=True),
+            lambda: scope.locator(f'[aria-label="{_css_escape(name)}"]'),
+            lambda: scope.locator(f'[title="{_css_escape(name)}"]'),
+            lambda: scope.locator(f'[alt="{_css_escape(name)}"]'),
+        )
+        for factory in selectors:
+            try:
+                loc = factory().first
+                if loc.count() and loc.is_visible():
+                    return _climb_to_sticker_item(loc)
+            except Exception:
+                continue
+
     if sticker.fallback_index is not None:
-        try:
-            items = panel.locator('[role="button"], img, [aria-label], [title]')
-            if items.count() > sticker.fallback_index:
-                return items.nth(sticker.fallback_index)
-        except Exception:
-            pass
+        for scope in scopes:
+            try:
+                items = scope.locator(".emojiEmojiItememojiItem")
+                if items.count() > sticker.fallback_index:
+                    return _climb_to_sticker_item(items.nth(sticker.fallback_index))
+            except Exception:
+                continue
     return None
+
+
+def _climb_to_sticker_item(locator):
+    """把命中的内部节点（如 img）上溯到外层可点击的 emojiEmojiItememojiItem。
+
+    找不到外层时，退回 closest 了 data-popupid / tabindex 的祖先；都没有则原样返回。
+    """
+    try:
+        outer = locator.locator(
+            "xpath=ancestor-or-self::*[contains(@class,'emojiEmojiItememojiItem')][1]"
+        )
+        if outer.count():
+            return outer.first
+    except Exception:
+        pass
+    try:
+        outer = locator.locator(
+            "xpath=ancestor-or-self::*[@data-popupid or @tabindex][1]"
+        )
+        if outer.count():
+            return outer.first
+    except Exception:
+        pass
+    try:
+        outer = locator.locator("xpath=ancestor::*[contains(@data-apm-action,'EmojiItem')][1]")
+        if outer.count():
+            return outer.first
+    except Exception:
+        pass
+    return locator
+
+
+def _mouse_event_click(locator) -> bool:
+    """在元素中心派发完整鼠标事件序列（真实点击被吞时兜底）。"""
+    try:
+        locator.evaluate(
+            """el => {
+                const r = el.getBoundingClientRect();
+                const x = r.left + r.width / 2;
+                const y = r.top + r.height / 2;
+                const opts = {bubbles: true, cancelable: true, clientX: x, clientY: y, view: window};
+                for (const t of ['pointerover', 'pointerenter', 'pointerdown', 'mousedown',
+                                 'pointerup', 'mouseup', 'click']) {
+                    const Ctor = t.startsWith('pointer') ? PointerEvent : MouseEvent;
+                    el.dispatchEvent(new Ctor(t, opts));
+                }
+            }"""
+        )
+        return True
+    except Exception:
+        return False
+
+
+def _real_click(locator) -> bool:
+    try:
+        if locator.count() and locator.is_visible():
+            locator.scroll_into_view_if_needed(timeout=1500)
+            locator.click(force=True, timeout=3000)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _click_sticker_item(item, panel_selector: str = "", page=None) -> bool:
+    """点击表情项发送。
+
+    真实 DOM：外层 `.emojiEmojiItememojiItem`（aria-haspopup=dialog）里包着
+    `.emojiEmojiItemimgBox[data-apm-action="EmojiItem"]` 再包 `<img>`。
+    真正的发送动作挂在 imgBox/项上；依次尝试多个目标，点后若面板关闭即视为成功。
+    返回 True 表示“至少发出一次点击动作”。
+    """
+    if item is None:
+        return False
+
+    # 收集候选点击目标：imgBox（动作节点）→ 内部 img → 外层项
+    targets = []
+    try:
+        box = item.locator('[data-apm-action="EmojiItem"]').first
+        if box.count():
+            targets.append(box)
+    except Exception:
+        pass
+    try:
+        img = item.locator("img").first
+        if img.count():
+            targets.append(img)
+    except Exception:
+        pass
+    targets.append(item)
+
+    clicked = False
+    for target in targets:
+        if _real_click(target):
+            clicked = True
+            if page is not None:
+                page.wait_for_timeout(350)
+                if _panel_closed_by_selector(page, panel_selector):
+                    return True
+        if _mouse_event_click(target):
+            clicked = True
+            if page is not None:
+                page.wait_for_timeout(350)
+                if _panel_closed_by_selector(page, panel_selector):
+                    return True
+    # 最后兜底：外层 el.click()
+    try:
+        item.evaluate("el => el.click()")
+        clicked = True
+    except Exception:
+        pass
+    return clicked
+
+
+def _panel_closed_by_selector(page, panel_selector: str) -> bool:
+    if not panel_selector:
+        return False
+    try:
+        loc = page.locator(panel_selector).first
+        return not (loc.count() and loc.is_visible())
+    except Exception:
+        return False
 
 
 def send_sticker(im: "DouyinIM", sticker: Sticker, timeout: float = 20.0) -> dict:
@@ -323,12 +577,44 @@ def send_sticker(im: "DouyinIM", sticker: Sticker, timeout: float = 20.0) -> dic
             return _make_result(False, False, reason="找不到表情按钮")
         if not _safe_click(button):
             return _make_result(False, False, reason="点击表情按钮失败")
-        im.page.wait_for_timeout(700)
+        # 等面板渲染出表情项（最多 ~3s，避免固定 sleep 不够导致后续查找失败）
+        opened = False
+        for _ in range(30):
+            try:
+                if im.page.locator(".emojiEmojiItememojiItem").count() > 0:
+                    opened = True
+                    break
+            except Exception:
+                pass
+            im.page.wait_for_timeout(100)
+        if not opened:
+            # 首个按钮可能不是表情按钮，逐个尝试其它候选，直到表情项出现
+            for selector in STICKER_BUTTONS:
+                try:
+                    cand = im.page.locator(selector).first
+                    if cand.count() and cand.is_visible():
+                        _safe_click(cand)
+                        for _ in range(20):
+                            if im.page.locator(".emojiEmojiItememojiItem").count() > 0:
+                                opened = True
+                                break
+                            im.page.wait_for_timeout(100)
+                    if opened:
+                        break
+                except Exception:
+                    continue
         panel = _first_visible(im.page, STICKER_PANELS)
-        if panel is None:
-            return _make_result(False, False, reason="找不到表情面板")
-
-        if sticker.category:
+        # 面板 selector 可能随抖音改版变化；找不到也不直接失败，
+        # 改为整页搜索表情项（表情项类名更稳定）。
+        try:
+            total_items = im.page.locator(".emojiEmojiItememojiItem").count()
+        except Exception:
+            total_items = -1
+        logger.info(
+            f"[STICKER] 按钮后表情项已出现={opened} 面板={'命中' if panel is not None else '未命中'} "
+            f"页面表情项数={total_items} 目标={sticker.name}"
+        )
+        if panel is not None and sticker.category:
             try:
                 category = panel.get_by_text(sticker.category, exact=True)
                 if category.count() and category.first.is_visible():
@@ -337,22 +623,25 @@ def send_sticker(im: "DouyinIM", sticker: Sticker, timeout: float = 20.0) -> dic
             except Exception:
                 pass
 
-        item = _find_sticker_item(panel, sticker)
+        item = _find_sticker_item(panel, sticker, page=im.page)
         if item is None:
+            # 打印所有候选描述，便于改正版后定位名字是否对得上
+            try:
+                names = im.page.locator(".emojiEmojiItememojiItemDesc").all_inner_texts()
+            except Exception:
+                names = []
+            logger.warning(f"[STICKER] 找不到原生表情：{sticker.name}；面板里现有：{names}")
             return _make_result(False, False, reason=f"找不到原生表情：{sticker.name}")
         resource_key = _sticker_resource_key(item)
+        panel_selector = _matched_panel_selector(im.page)
         attempted = True
-        if not _safe_click(item):
+        # 动态表情点击即发送、面板自动关闭，不需要再点发送按钮
+        if not _click_sticker_item(item, panel_selector=panel_selector, page=im.page):
             return _make_result(False, True, reason="点击表情失败")
         im.page.wait_for_timeout(300)
-        # 部分表情点击后还需要点发送
-        try:
-            ready = im.page.locator(SEL_SEND_BTN_READY).first
-            if ready.count() and ready.is_visible():
-                im.trigger_send()
-        except Exception:
-            pass
-        result = _wait_media_state(im, sends_before, msg_before, resource_key, timeout)
+        result = _wait_media_state(
+            im, sends_before, msg_before, resource_key, timeout, panel_selector=panel_selector
+        )
         logger.info(
             f"[STICKER] {sticker.name} -> {'成功' if result['ok'] else '未确认'}"
             f"（{result.get('via') or '-'}）"
@@ -417,9 +706,11 @@ def _open_share_panel(page, timeout_ms: int = 20000) -> None:
 
 
 def _share_to_friend(page, friend: str) -> str:
-    panel = page.locator(f'[{SHARE_PANEL_ATTR}="1"]')
+    # 注意：cloakbrowser 的 humanize 模式不支持链式 locator（`a >> b` / panel.locator(...)），
+    # 只认单一 CSS/text 选择器。这里统一用「父  子」拼成一个 CSS 选择器，避免被拦截。
+    panel_sel = f'[{SHARE_PANEL_ATTR}="1"]'
     try:
-        search = panel.locator("input").first
+        search = page.locator(f'{panel_sel} input').first
         search.click(timeout=5000)
         try:
             search.fill(friend)
