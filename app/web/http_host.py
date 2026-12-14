@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import hmac
 import json
+import mimetypes
 import os
 import signal
 import threading
@@ -26,8 +27,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from app.paths import APP_DIR
 from app.web.bridge import Bridge
 from app.web.service import make_bridge
+from core.emoji import find_default, find_dynamic
 
 CONSOLE_HOST = os.getenv("CONSOLE_HOST", "0.0.0.0")
 CONSOLE_PORT = int(os.getenv("CONSOLE_PORT") or "8080")
@@ -203,8 +206,44 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 "height": frame.get("height", 0),
                 "image": base64.b64encode(frame["jpeg"]).decode("ascii"),
             })
+        elif path == "/api/emoji":
+            query = self._query()
+            kind = str((query.get("kind") or ["default"])[0])
+            name = str((query.get("name") or [""])[0])
+            target = find_dynamic(name) if kind == "dynamic" else find_default(name)
+            if target is None:
+                self._send(404, b"emoji not found", "text/plain; charset=utf-8")
+                return
+            self._serve_file(target)
+        elif path == "/api/media":
+            query = self._query()
+            folder = str((query.get("dir") or [""])[0])
+            name = str((query.get("name") or [""])[0])
+            if folder not in ("message_media", "media_cache") or not name:
+                self._send(400, b"bad media request", "text/plain; charset=utf-8")
+                return
+            base = (APP_DIR / folder).resolve()
+            target = (base / Path(name).name).resolve()
+            try:
+                target.relative_to(base)
+            except ValueError:
+                self._send(400, b"bad media path", "text/plain; charset=utf-8")
+                return
+            if not target.is_file():
+                self._send(404, b"media not found", "text/plain; charset=utf-8")
+                return
+            self._serve_file(target)
         else:
             self._send(404, b"not found", "text/plain; charset=utf-8")
+
+    def _serve_file(self, target: Path) -> None:
+        try:
+            body = target.read_bytes()
+        except OSError:
+            self._send(404, b"file not found", "text/plain; charset=utf-8")
+            return
+        content_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+        self._send(200, body, content_type)
 
     def _serve_index(self) -> None:
         try:

@@ -59,6 +59,13 @@ class MessageFunctionTests(unittest.TestCase):
         self.assertEqual(messages[1].video_type, "hot")
         self.assertEqual(messages[1].tags, ["美食", "探店"])
 
+    def test_sticker_function(self):
+        messages = build_messages('{{ sticker("续火花", category="常用") }}', now=NOW)
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0].kind, "sticker")
+        self.assertEqual(messages[0].content, "续火花")
+        self.assertEqual(messages[0].meta["category"], "常用")
+
     def test_if_condition_controls_messages(self):
         template = '{% if friend == "张三" %}{{ text("专属") }}{% endif %}'
         self.assertEqual(build_messages(template, context={"friend": "张三"})[0].content, "专属")
@@ -118,6 +125,11 @@ class LimitAndFallbackTests(unittest.TestCase):
     def test_legacy_api_placeholder(self, _mock):
         messages = build_messages("[API]")
         self.assertEqual(messages[0].content, "一言")
+
+    @patch("core.msg_builder.request_hitokoto", side_effect=AssertionError("不应请求网络"))
+    def test_preview_hitokoto_is_injected_without_network(self, _mock):
+        messages = build_messages("[API]", hitokoto_value="缓存一言")
+        self.assertEqual(messages[0].content, "缓存一言")
 
     @patch("core.msg_builder.get_config", return_value={"messageTemplate": "你好"})
     def test_build_message_returns_text_only(self, _mock):

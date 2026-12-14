@@ -78,7 +78,7 @@ _WEEKDAYS = ("星期一", "星期二", "星期三", "星期四", "星期五", "�
 
 @dataclass
 class TemplateMessage:
-    kind: str  # text | image | video
+    kind: str  # text | image | video | sticker
     content: str = ""
     path: str = ""
     url: str = ""
@@ -349,7 +349,14 @@ def _text_impl(collector: MessageCollector, content="", strip=True) -> str:
     return collector.add(TemplateMessage(kind="text", content=text))
 
 
-def _image_impl(collector: MessageCollector, path="", alt="", timeout=None, max_bytes=None) -> str:
+def _image_impl(
+    collector: MessageCollector,
+    path="",
+    alt="",
+    timeout=None,
+    max_bytes=None,
+    download=True,
+) -> str:
     if not collector.can_add():
         return ""
     raw = "" if path is None else str(path).strip()
@@ -358,6 +365,14 @@ def _image_impl(collector: MessageCollector, path="", alt="", timeout=None, max_
         return ""
     parsed = urlparse(raw)
     if parsed.scheme.lower() in ("http", "https"):
+        if not download:
+            return collector.add(
+                TemplateMessage(
+                    kind="image",
+                    url=raw,
+                    meta={"alt": str(alt or ""), "source": raw, "remote": True},
+                )
+            )
         local = _download_image(raw, timeout=timeout, max_bytes=max_bytes)
         if local is None:
             return ""
@@ -405,6 +420,36 @@ def _video_impl(collector: MessageCollector, url="", type="", tags=None, count=1
     )
 
 
+def _sticker_impl(
+    collector: MessageCollector,
+    name="",
+    category="",
+    accessible_name="",
+    fallback_index=None,
+) -> str:
+    if not collector.can_add():
+        return ""
+    sticker_name = "" if name is None else str(name).strip()
+    if not sticker_name:
+        logger.warning("[MSG] sticker 缺少 name")
+        return ""
+    try:
+        fallback = None if fallback_index is None else int(fallback_index)
+    except (TypeError, ValueError):
+        fallback = None
+    return collector.add(
+        TemplateMessage(
+            kind="sticker",
+            content=sticker_name,
+            meta={
+                "category": str(category or ""),
+                "accessible_name": str(accessible_name or sticker_name),
+                "fallback_index": fallback,
+            },
+        )
+    )
+
+
 def _split_filter(value, sep=None, maxsplit=-1):
     return str(value if value is not None else "").split(sep, maxsplit)
 
@@ -427,7 +472,12 @@ def _regex_replace_filter(value, pattern, repl="", count=0):
         return text
 
 
-def _make_env(collector: MessageCollector, now_base=None) -> SandboxedEnvironment:
+def _make_env(
+    collector: MessageCollector,
+    now_base=None,
+    download_images=True,
+    hitokoto_value=None,
+) -> SandboxedEnvironment:
     env = SandboxedEnvironment(undefined=ChainableUndefined, autoescape=False)
     env.globals.pop("lipsum", None)
     env.globals["range"] = _safe_range
@@ -446,6 +496,8 @@ def _make_env(collector: MessageCollector, now_base=None) -> SandboxedEnvironmen
             return ""
 
     def hitokoto_fn(*args, **kwargs):
+        if hitokoto_value is not None:
+            return str(hitokoto_value)
         if args:
             if "types" in kwargs:
                 raise TypeError("hitokoto() 的 types 只能传一次")
@@ -461,7 +513,9 @@ def _make_env(collector: MessageCollector, now_base=None) -> SandboxedEnvironmen
 
     def image_fn(path="", alt="", timeout=None, max_bytes=None):
         try:
-            return _image_impl(collector, path, alt, timeout, max_bytes)
+            return _image_impl(
+                collector, path, alt, timeout, max_bytes, download=download_images
+            )
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[MSG] image() 失败：{type(exc).__name__}: {exc}")
             return ""
@@ -473,11 +527,26 @@ def _make_env(collector: MessageCollector, now_base=None) -> SandboxedEnvironmen
             logger.warning(f"[MSG] video() 失败：{type(exc).__name__}: {exc}")
             return ""
 
+    def sticker_fn(
+        name="",
+        category="",
+        accessible_name="",
+        fallback_index=None,
+    ):
+        try:
+            return _sticker_impl(
+                collector, name, category, accessible_name, fallback_index
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[MSG] sticker() 失败：{type(exc).__name__}: {exc}")
+            return ""
+
     env.globals["now"] = now_fn
     env.globals["hitokoto"] = hitokoto_fn
     env.globals["text"] = text_fn
     env.globals["image"] = image_fn
     env.globals["video"] = video_fn
+    env.globals["sticker"] = sticker_fn
 
     for name in DISALLOWED_FILTERS:
         env.filters.pop(name, None)
@@ -515,17 +584,29 @@ def _max_messages(max_messages=None) -> int:
     return max(1, min(MAX_MESSAGES_UPPER, int(max_messages)))
 
 
-def _fallback_messages(template: str, max_messages: int) -> list[TemplateMessage]:
+def _fallback_messages(
+    template: str,
+    max_messages: int,
+    hitokoto_value=None,
+) -> list[TemplateMessage]:
     text = re.sub(r"\{%.*?%\}", "", template, flags=re.S)
     text = re.sub(r"\{\{.*?\}\}", "", text, flags=re.S)
-    text = text.replace("[API]", _hitokoto_impl())
+    value = _hitokoto_impl() if hitokoto_value is None else str(hitokoto_value)
+    text = text.replace("[API]", value)
     text = text.strip()
     if not text:
         text = "续火花"
     return [TemplateMessage(kind="text", content=text)][:max_messages]
 
 
-def build_messages(template=None, context=None, now=None, max_messages=None) -> list[TemplateMessage]:
+def build_messages(
+    template=None,
+    context=None,
+    now=None,
+    max_messages=None,
+    download_images=True,
+    hitokoto_value=None,
+) -> list[TemplateMessage]:
     """渲染模板为消息列表。
 
     template 为空时使用配置的 MESSAGE_TEMPLATE。
@@ -538,13 +619,18 @@ def build_messages(template=None, context=None, now=None, max_messages=None) -> 
     source = original.replace("[API]", "{{ hitokoto() }}")
     limit = _max_messages(max_messages)
     collector = MessageCollector(limit)
-    env = _make_env(collector, now_base=now)
+    env = _make_env(
+        collector,
+        now_base=now,
+        download_images=download_images,
+        hitokoto_value=hitokoto_value,
+    )
     ctx = dict(context or {})
     try:
         rendered = env.from_string(source).render(**ctx)
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"[MSG] 模板解析失败，回退纯文本：{type(exc).__name__}: {exc}")
-        return _fallback_messages(original, limit)
+        return _fallback_messages(original, limit, hitokoto_value=hitokoto_value)
     messages = _split_rendered(rendered, collector)
     if len(messages) > limit:
         logger.warning(f"[MSG] 消息数超过上限 {limit}，已截取前 {limit} 条")

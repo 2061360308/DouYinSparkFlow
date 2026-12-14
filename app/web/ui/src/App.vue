@@ -33,6 +33,7 @@
         <div class="content-scroll">
           <template v-if="state">
             <BaseConfig v-if="activeView === 'base'" :config="state.config" :options="state.options" @change="markDirty" />
+            <MessageTemplate v-if="activeView === 'message'" :config="state.config" :options="state.options" @change="markDirty" />
             <Accounts v-if="activeView === 'accounts'" :accounts="state.config.accounts" @change="markDirty" @refresh="load" />
             <AiChat v-if="activeView === 'ai-chat'" :config="state.config" @change="markDirty" @start="startAiChat" />
             <Tunnel v-if="activeView === 'tunnel' && (IS_WEB || isConfigMode)" :proxy="state.proxy" @change="markDirty" />
@@ -92,6 +93,7 @@ import {
   CalendarDays,
   GlobeCode,
   MessageSquareShare,
+  MessageSquareText,
   MessagesSquare,
   PanelLeft,
   Play,
@@ -101,6 +103,7 @@ import {
 import { py, on } from './api'
 import { IS_WEB } from './platform'
 import BaseConfig from './views/BaseConfig.vue'
+import MessageTemplate from './views/MessageTemplate.vue'
 import Accounts from './views/Accounts.vue'
 import AiChat from './views/AiChat.vue'
 import Tunnel from './views/Tunnel.vue'
@@ -147,6 +150,7 @@ const GithubIcon = {
 const navItems = [
   { id: 'summary', label: '概览', icon: Sparkles },
   { id: 'accounts', label: '账户配置', icon: Users },
+  { id: 'message', label: '消息模板', icon: MessageSquareText },
   { id: 'base', label: '任务配置', icon: Play },
   { id: 'ai-chat', label: 'AI 陪聊', icon: MessagesSquare },
   { id: 'runlog', label: '执行日志', icon: CalendarDays },

@@ -20,7 +20,7 @@ window.__pyOn = (event, data) => {
 
 function callNow(method, payload) {
   return window.$py(method, payload ?? null).then((res) => {
-    if (res && typeof res === 'object' && 'error' in res) {
+    if (res && typeof res === 'object' && res.error) {
       const err = new Error(String(res.error))
       err.pyError = true
       throw err
