@@ -38,6 +38,12 @@ class PlainTextTests(unittest.TestCase):
         self.assertEqual(messages[0].kind, "text")
         self.assertEqual(messages[0].content, "第一行\n第二行")
 
+    def test_literal_newlines_leave_quoted_args_intact(self):
+        messages = build_messages(r'{{ text("C:\\new\\report") }}\r\n{{ video(type="hot") }}\n{{ text("后续") }}')
+        self.assertEqual([m.kind for m in messages], ["text", "video", "text"])
+        self.assertEqual(messages[0].content, r"C:\new\report")
+        self.assertEqual(build_messages(r"一\r\n二\n三\r四")[0].content, "一\n二\n三\n四")
+
     def test_inline_expression_does_not_split_text(self):
         messages = build_messages(
             "今天{{ now('weekday', tz='UTC') }}",

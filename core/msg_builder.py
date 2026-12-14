@@ -23,6 +23,7 @@ from urllib.parse import urlparse
 
 import requests
 from jinja2 import ChainableUndefined
+from jinja2.ext import Extension
 from jinja2.sandbox import SandboxedEnvironment
 
 from app import paths
@@ -472,13 +473,24 @@ def _regex_replace_filter(value, pattern, repl="", count=0):
         return text
 
 
+class _TextNewlines(Extension):
+    """只归一化模板正文里的转义换行，Jinja 字符串由解析器自身处理。"""
+
+    def filter_stream(self, stream):
+        for token in stream:
+            if token.type == "data":
+                value = re.sub(r"\\r\\n|\\[rn]", "\n", token.value)
+                token = token._replace(value=value)
+            yield token
+
+
 def _make_env(
     collector: MessageCollector,
     now_base=None,
     download_images=True,
     hitokoto_value=None,
 ) -> SandboxedEnvironment:
-    env = SandboxedEnvironment(undefined=ChainableUndefined, autoescape=False)
+    env = SandboxedEnvironment(undefined=ChainableUndefined, autoescape=False, extensions=[_TextNewlines])
     env.globals.pop("lipsum", None)
     env.globals["range"] = _safe_range
 
@@ -616,15 +628,6 @@ def build_messages(
     config = get_config()
     original = template if template is not None else config.get("messageTemplate", "续火花")
     original = str(original or "")
-    # 统一换行：配置里的转义序列（字面量 \r\n / \r / \n）和真实换行都归一成真实 \n。
-    # 只替换字面量转义，不会动模板表达式里的内容；真实换行一并归一。
-    original = (
-        original.replace("\\r\\n", "\n")
-        .replace("\\n", "\n")
-        .replace("\\r", "\n")
-        .replace("\r\n", "\n")
-        .replace("\r", "\n")
-    )
     source = original.replace("[API]", "{{ hitokoto() }}")
     limit = _max_messages(max_messages)
     collector = MessageCollector(limit)

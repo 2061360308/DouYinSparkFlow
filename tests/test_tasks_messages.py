@@ -84,9 +84,10 @@ class TaskMessageTests(unittest.TestCase):
         open_panel.assert_not_called()
         page.close.assert_called_once()
 
+    @patch("core.im_sender._find_share_recipient")
     @patch("core.im_sender._open_share_panel")
     @patch("core.im_sender._share_to_friend", return_value="toast")
-    def test_fixed_video_and_short_link(self, share, open_panel):
+    def test_fixed_video_and_short_link(self, share, open_panel, find_friend):
         im = Mock()
         page = im.page.context.new_page.return_value
         page.url = "https://www.douyin.com/video/123"
@@ -95,6 +96,20 @@ class TaskMessageTests(unittest.TestCase):
             self.assertEqual(page.goto.call_args.args[0], url)
         self.assertFalse(im_sender.share_video_to_friend(im, "https://example.com/video/1", "好友")["ok"])
         self.assertEqual(share.call_count, 2)
+
+    @patch("core.im_sender._find_share_recipient")
+    @patch("core.im_sender._open_share_panel")
+    @patch("core.im_sender._share_to_friend")
+    def test_changed_video_cancels_before_click(self, share, open_panel, find_friend):
+        im = Mock()
+        page = im.page.context.new_page.return_value
+        page.url = "https://www.douyin.com/video/123"
+        find_friend.side_effect = lambda *_: setattr(page, "url", "https://www.douyin.com/video/456")
+        result = im_sender.share_video_to_friend(im, page.url, "好友")
+        self.assertEqual(result["delivery_state"], "not_sent")
+        self.assertIn("已切换", result["reason"])
+        share.assert_not_called()
+        page.close.assert_called_once()
 
     def test_send_sticker(self):
         im = Mock()
