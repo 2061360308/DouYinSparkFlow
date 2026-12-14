@@ -2388,10 +2388,10 @@ class DouyinIM:
 
         return send_sticker(self, sticker, timeout=timeout)
 
-    def share_video_to_friend(self, video_url, friend_name, timeout=30.0):
+    def share_video_to_friend(self, video_url, friend_name, timeout=30.0, *, source=""):
         from core.im_sender import share_video_to_friend
 
-        return share_video_to_friend(self, video_url, friend_name, timeout=timeout)
+        return share_video_to_friend(self, video_url, friend_name, timeout=timeout, source=source)
 
     def fold_groups(self):
         """折叠组 / 陌生人组是独立容器，主容器扫不到。这里列出它们的条目数，

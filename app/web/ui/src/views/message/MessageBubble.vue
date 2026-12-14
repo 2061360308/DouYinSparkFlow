@@ -32,8 +32,8 @@
           <Play :size="28" fill="currentColor" />
         </div>
         <div class="video-info">
-          <strong>{{ message.video_type || '视频分享' }}</strong>
-          <span>{{ message.url || '未填写链接' }}</span>
+          <strong>{{ message.url ? '指定视频' : videoSource }}</strong>
+          <span>{{ message.url || '发送时随机选择一条' }}</span>
           <small v-if="(message.tags || []).length">#{{ (message.tags || []).join(' #') }}</small>
         </div>
       </div>
@@ -67,6 +67,11 @@ const props = defineProps({
   message: { type: Object, required: true },
   emojiMap: { type: Object, default: () => ({}) },
 })
+
+const videoSource = computed(() => ({
+  hot: '热门视频',
+  liked: '我的喜欢',
+}[props.message.video_type] || props.message.video_type || '视频分享'))
 
 const textParts = computed(() => {
   const text = String(props.message.text || '')

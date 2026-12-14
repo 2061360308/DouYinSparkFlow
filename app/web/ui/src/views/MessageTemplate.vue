@@ -4,7 +4,7 @@
       <span v-for="warning in warnings" :key="warning">{{ warning }}</span>
     </div>
 
-    <div v-if="mode === 'standard'" class="standard-layout">
+    <div v-show="mode === 'standard'" class="standard-layout">
       <div class="standard-chat">
         <ChatPreview
           ref="chatPreview"
@@ -56,7 +56,8 @@
               <el-popover
                 v-model:visible="emojiVisible"
                 placement="top"
-                :width="360"
+                width="min(360px, calc(100vw - 24px))"
+                :show-arrow="false"
                 trigger="click"
                 popper-class="emoji-popover"
               >
@@ -90,7 +91,7 @@
                 <div class="tool-menu function-menu">
                   <button type="button" @click="openFunction('datetime')">日期时间</button>
                   <button type="button" @click="openFunction('hitokoto')">一言</button>
-                  <button type="button" @click="openFunction('friend')">好友消息</button>
+                  <button type="button" @click="openFunction('friend')">用户信息</button>
                 </div>
               </el-popover>
 
@@ -109,7 +110,7 @@
       </div>
     </div>
 
-    <div v-else class="advanced-layout">
+    <div v-if="mode === 'advanced'" class="advanced-layout">
       <div class="editor-pane">
         <div class="pane-head">
           <span>Jinja2 模板</span>
@@ -158,14 +159,17 @@
 
     <el-dialog v-model="videoDialog.visible" title="添加视频分享" width="480px">
       <div class="dialog-form">
-        <label>视频链接</label>
-        <el-input v-model="videoDialog.url" placeholder="https://www.douyin.com/video/..." />
-        <label>视频类型（可选）</label>
-        <el-input v-model="videoDialog.video_type" placeholder="例如 热门、美食" />
-        <label>标签（可选）</label>
-        <el-input v-model="videoDialog.tags" placeholder="多个标签用逗号分隔" />
-        <label>数量</label>
-        <el-input-number v-model="videoDialog.count" :min="1" :max="10" />
+        <label>视频来源</label>
+        <el-select v-model="videoDialog.source" class="full">
+          <el-option label="热门视频随机一条" value="hot" />
+          <el-option label="我的喜欢随机一条" value="liked" />
+          <el-option label="指定视频链接" value="url" />
+        </el-select>
+        <template v-if="videoDialog.source === 'url'">
+          <label>视频链接</label>
+          <el-input v-model="videoDialog.url" placeholder="https://www.douyin.com/video/..." />
+        </template>
+        <span v-else>发送时从{{ videoDialog.source === 'hot' ? '抖音热门视频' : '发送账号的喜欢列表' }}中随机选择一条。</span>
       </div>
       <template #footer>
         <button class="dialog-btn secondary" @click="videoDialog.visible = false">取消</button>
@@ -183,13 +187,13 @@
         <el-input-number v-model="hitokotoForm.timeout" :min="1" :max="30" />
       </div>
       <div v-else-if="functionDialog.kind === 'friend'" class="dialog-form">
-        <label>好友消息类型</label>
+        <label>用户信息类型</label>
         <el-select v-model="friendForm.field" class="full">
           <el-option label="好友昵称" value="friend" />
           <el-option label="好友备注" value="remark" />
           <el-option label="好友抖音昵称" value="nickname" />
           <el-option label="好友抖音号" value="douyin_id" />
-          <el-option label="好友 uid" value="uid" />
+          <el-option label="好友 UID" value="uid" />
         </el-select>
       </div>
       <div v-else class="dialog-form">
@@ -225,7 +229,7 @@
       </div>
       <template #footer>
         <button class="dialog-btn secondary" @click="functionDialog.visible = false">取消</button>
-        <button class="dialog-btn primary" @click="applyFunction">插入</button>
+        <button class="dialog-btn primary" @click="applyFunction">{{ functionDialog.editing ? '保存' : '插入' }}</button>
       </template>
     </el-dialog>
 
@@ -292,7 +296,7 @@ const emojiVisible = ref(false)
 const moreVisible = ref(false)
 
 const imageDialog = ref({ visible: false, url: '', alt: '' })
-const videoDialog = ref({ visible: false, url: '', video_type: '', tags: '', count: 1 })
+const videoDialog = ref({ visible: false, url: '', source: 'hot' })
 const functionDialog = ref({ visible: false, kind: 'datetime', editing: null })
 const nowForm = ref({ kind: 'date', format: '', offset_days: 0, tz: '', lunar_style: 'chinese' })
 const hitokotoForm = ref({ types: [], timeout: 10 })
@@ -310,9 +314,9 @@ const emojiMap = computed(() =>
   Object.fromEntries((emojiCatalog.value.default || []).map((item) => [item.name, item])),
 )
 const functionDialogTitle = computed(() => {
-  if (functionDialog.value.kind === 'hitokoto') return '插入一言'
-  if (functionDialog.value.kind === 'friend') return '插入好友消息'
-  return '插入日期时间'
+  const { kind, editing } = functionDialog.value
+  const name = { hitokoto: '一言', friend: '用户信息', datetime: '日期时间' }[kind]
+  return (editing ? '编辑' : '插入') + name
 })
 const friendOptions = computed(() => {
   const names = new Set()
@@ -346,10 +350,10 @@ function buildContext() {
   const friend = account?.targets?.[0] || '示例好友'
   return {
     friend,
-    remark: '',
+    remark: '示例备注',
     nickname: friend,
-    douyin_id: '',
-    uid: '',
+    douyin_id: '示例抖音号',
+    uid: '示例 UID',
     account_unique_id: selectedAccount.value,
     unique_id: selectedAccount.value,
   }
@@ -400,7 +404,7 @@ async function refreshStandardPreview(emitChange = true) {
   } catch (e) {
     ElMessage({ type: 'error', message: `模板预览失败：${String(e.message || e)}` })
   } finally {
-    standardBusy.value = false
+    if (version === previewVersion) standardBusy.value = false
   }
 }
 
@@ -514,22 +518,17 @@ function addOnlineImage() {
 }
 
 function openVideoDialog() {
-  videoDialog.value = { visible: true, url: '', video_type: '', tags: '', count: 1 }
+  videoDialog.value = { visible: true, url: '', source: 'hot' }
 }
 
 function addVideo() {
-  const url = videoDialog.value.url.trim()
-  if (!url) {
-    ElMessage({ type: 'warning', message: '请填写视频链接' })
+  const { source } = videoDialog.value
+  const url = source === 'url' ? videoDialog.value.url.trim() : ''
+  if (source === 'url' && !/^https?:\/\/(?:(?:www\.|m\.)?douyin\.com\/(?:share\/)?video\/\d+|v\.douyin\.com\/[\w-]+)\/?(?:[?#].*)?$/i.test(url)) {
+    ElMessage.warning('请输入有效的抖音视频链接或短链接')
     return
   }
-  addBlock({
-    type: 'video',
-    url,
-    video_type: videoDialog.value.video_type,
-    tags: videoDialog.value.tags,
-    count: videoDialog.value.count || 1,
-  })
+  addBlock({ type: 'video', url, video_type: url ? '' : source, count: 1 })
   videoDialog.value.visible = false
 }
 
@@ -538,7 +537,7 @@ const friendFieldLabels = {
   remark: '好友备注',
   nickname: '好友抖音昵称',
   douyin_id: '抖音号',
-  uid: '好友 uid',
+  uid: '好友 UID',
 }
 const nowKindLabels = {
   date: '日期',
@@ -656,23 +655,26 @@ function onAdvancedInput() {
 }
 
 async function onModeChange(nextMode) {
-  if (nextMode === mode.value) return
+  if (nextMode === mode.value || standardBusy.value || loading.value) return
+  clearTimeout(advancedTimer)
   if (nextMode === 'advanced') {
     mode.value = 'advanced'
     advancedTemplate.value = props.config.message_template || ''
     await refreshAdvancedPreview()
     return
   }
-  const parsed = await py('message_template_parse', {
-    template: advancedTemplate.value || props.config.message_template || '',
-  })
-  if (!parsed.ok) {
-    mode.value = 'advanced'
-    ElMessage({
-      type: 'warning',
-      message: `当前模板包含高级语法，无法切回简易模式：${parsed.error || ''}`,
-    })
+  let parsed
+  loading.value = true
+  const template = advancedTemplate.value
+  try {
+    parsed = await py('message_template_parse', { template })
+    if (template !== advancedTemplate.value) return
+    if (!parsed.ok) throw new Error(parsed.error || '含高级语法')
+  } catch (e) {
+    ElMessage.warning('无法切回普通模式：' + (e.message || e))
     return
+  } finally {
+    loading.value = false
   }
   blocks.value = parsed.blocks || []
   mode.value = 'standard'
@@ -996,18 +998,13 @@ onUnmounted(() => {
   color: #d93025;
 }
 
-:global(.emoji-popover.el-popper) {
+:global(.el-popover.el-popper.emoji-popover) {
   padding: 0 !important;
-  border: 1px solid var(--vg-border) !important;
-  border-radius: 12px !important;
+  border: 0 !important;
+  border-radius: 10px;
   overflow: hidden;
-  background: var(--vg-bg) !important;
-  box-shadow: var(--vg-shadow-pop) !important;
-}
-
-:global(.emoji-popover .el-popper__arrow::before) {
-  border: 1px solid var(--vg-border);
-  background: var(--vg-bg);
+  background: transparent !important;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.12);
 }
 
 @media (max-width: 900px) {

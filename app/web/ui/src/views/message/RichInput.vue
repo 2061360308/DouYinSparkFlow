@@ -5,27 +5,73 @@
     contenteditable="true"
     role="textbox"
     :data-placeholder="placeholder"
-    @input="$emit('change')"
+    @input="onInput"
+    @blur="rememberSelection"
+    @mouseover="showInfo"
+    @mouseout="hideInfo"
+    @focusin="showInfo"
+    @focusout="hideInfo"
+    @scroll="hovered = null"
     @click="onClick"
     @keydown="onKeydown"
     @paste="onPaste"
   />
+  <el-tooltip
+    v-if="hovered"
+    virtual-triggering
+    :virtual-ref="hovered"
+    :visible="true"
+    :enterable="false"
+    placement="top"
+  >
+    <template #content>
+      <div class="fn-info">
+        {{ hovered.dataset.label }} · 点击编辑<br />
+        {{ hovered.dataset.expr }}
+      </div>
+    </template>
+  </el-tooltip>
 </template>
 
 <script setup>
-import { ref } from 'vue'
+import { ref, shallowRef } from 'vue'
 
 defineProps({
   placeholder: { type: String, default: '发送消息' },
 })
 const emit = defineEmits(['change', 'send', 'edit-function'])
 const editor = ref(null)
+const hovered = shallowRef(null)
+let savedRange = null
+
+// 选择器和弹窗会抢走焦点，保留打开前的插入位置。
+function rememberSelection() {
+  const selection = window.getSelection()
+  if (!selection?.rangeCount) return
+  const range = selection.getRangeAt(0)
+  if (editor.value?.contains(range.commonAncestorContainer)) savedRange = range.cloneRange()
+}
+
+function showInfo(event) {
+  hovered.value = event.target.closest('.fn-chip')
+}
+
+function hideInfo(event) {
+  if (!hovered.value?.contains(event.relatedTarget)) hovered.value = null
+}
+
+function onInput() {
+  hovered.value = null
+  emit('change')
+}
 
 function focus() {
   editor.value?.focus()
 }
 
 function clear() {
+  savedRange = null
+  hovered.value = null
   if (editor.value) editor.value.innerHTML = ''
   emit('change')
 }
@@ -41,31 +87,33 @@ function makeEmoji(item) {
   return img
 }
 
-function metaText(expr, label) {
-  return `${label}：{{ ${expr} }}（点击编辑）`
-}
-
 function makeFunction(expr, label, meta = null) {
   const chip = document.createElement('span')
-  chip.className = 'fn-chip'
+  chip.className = 'fn-chip el-tag el-tag--primary el-tag--light el-tag--small'
+  chip.tabIndex = 0
+  chip.setAttribute('role', 'button')
+  chip.setAttribute('aria-label', label)
   chip.contentEditable = 'false'
   chip.dataset.expr = expr
   chip.dataset.meta = JSON.stringify(meta || {})
+  chip.dataset.label = label
   chip.textContent = label
-  chip.title = metaText(expr, label)
+  const close = document.createElement('button')
+  close.type = 'button'
+  close.className = 'fn-close'
+  close.setAttribute('aria-label', '删除' + label)
+  close.textContent = '×'
+  chip.append(close)
   return chip
 }
 
 function insertNode(node) {
   const root = editor.value
   if (!root) return
+  if (document.activeElement === root) rememberSelection()
+  let range = savedRange && root.contains(savedRange.commonAncestorContainer) ? savedRange : null
   root.focus()
   const selection = window.getSelection()
-  let range = null
-  if (selection && selection.rangeCount) {
-    const current = selection.getRangeAt(0)
-    if (root.contains(current.commonAncestorContainer)) range = current
-  }
   if (!range) {
     range = document.createRange()
     range.selectNodeContents(root)
@@ -79,6 +127,7 @@ function insertNode(node) {
   range.setEndAfter(space)
   selection?.removeAllRanges()
   selection?.addRange(range)
+  savedRange = range.cloneRange()
   emit('change')
 }
 
@@ -95,10 +144,12 @@ function replaceFunction(element, expr, label, meta = null) {
     insertFunction(expr, label, meta)
     return
   }
-  element.dataset.expr = expr
-  element.dataset.meta = JSON.stringify(meta || {})
-  element.textContent = label
-  element.title = metaText(expr, label)
+  hovered.value = null
+  const chip = makeFunction(expr, label, meta)
+  element.replaceWith(chip)
+  savedRange = document.createRange()
+  savedRange.setStartAfter(chip)
+  savedRange.collapse(true)
   emit('change')
 }
 
@@ -106,6 +157,17 @@ function onClick(event) {
   const chip = event.target?.closest?.('.fn-chip')
   if (!chip || !editor.value?.contains(chip)) return
   event.preventDefault()
+  hovered.value = null
+  if (event.target.closest('.fn-close')) {
+    const next = chip.nextSibling
+    chip.remove()
+    if (next?.nodeType === Node.TEXT_NODE && next.data.startsWith('\u200b')) {
+      next.deleteData(0, 1)
+      if (!next.length) next.remove()
+    }
+    emit('change')
+    return
+  }
   let meta = {}
   try {
     meta = JSON.parse(chip.dataset.meta || '{}')
@@ -115,7 +177,7 @@ function onClick(event) {
   emit('edit-function', {
     element: chip,
     expr: String(chip.dataset.expr || ''),
-    label: String(chip.textContent || ''),
+    label: chip.dataset.label,
     meta,
   })
 }
@@ -161,15 +223,13 @@ function getSegments() {
   const merged = []
   for (const segment of segments) {
     if (!segment.value) continue
-    if (merged.length && merged[merged.length - 1].type === segment.type) {
+    if (segment.type === 'text' && merged.at(-1)?.type === 'text') {
       merged[merged.length - 1].value += segment.value
     } else {
       merged.push({ ...segment })
     }
   }
-  return merged
-    .map((segment) => ({ ...segment, value: segment.value.replace(/\u200b/g, '') }))
-    .filter((segment) => segment.type === 'expr' || segment.value.trim())
+  return merged.some(segment => segment.value.trim()) ? merged : []
 }
 
 function isEmpty() {
@@ -177,6 +237,13 @@ function isEmpty() {
 }
 
 function onKeydown(event) {
+  if (event.target.closest('.fn-chip')) {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault()
+      event.target.click()
+    }
+    return
+  }
   if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
     event.preventDefault()
     emit('send')
@@ -224,12 +291,37 @@ defineExpose({ focus, clear, insertEmoji, insertFunction, replaceFunction, inser
   display: inline-flex;
   align-items: center;
   margin: 0 2px;
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: #eef2ff;
-  color: #3730a3;
-  font-size: 12px;
-  line-height: 18px;
+  padding: 0 4px 0 7px;
+  cursor: pointer;
   user-select: none;
+  vertical-align: middle;
+}
+
+.rich-input :deep(.fn-close) {
+  visibility: hidden;
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  margin-left: 3px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  font: 14px/14px sans-serif;
+  cursor: pointer;
+}
+
+.rich-input :deep(.fn-chip:is(:hover, :focus-within) .fn-close) {
+  visibility: visible;
+}
+
+.rich-input :deep(.fn-close:hover) {
+  color: white;
+  background: var(--el-color-primary);
+}
+
+.fn-info {
+  max-width: min(320px, 75vw);
+  overflow-wrap: anywhere;
 }
 </style>

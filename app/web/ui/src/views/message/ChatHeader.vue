@@ -22,15 +22,23 @@
       >
         {{ refreshing ? '刷新中…' : '刷新一言' }}
       </button>
-      <el-radio-group class="mode-switch" :model-value="mode" @change="$emit('mode-change', $event)">
-        <el-radio-button value="standard">简易模式</el-radio-button>
-        <el-radio-button value="advanced">高级模式</el-radio-button>
-      </el-radio-group>
+      <button
+        type="button"
+        class="refresh-btn mode-switch"
+        :disabled="syncing"
+        :title="mode === 'standard' ? '切换到高级模式' : '切换到普通模式'"
+        @click="$emit('mode-change', mode === 'standard' ? 'advanced' : 'standard')"
+      >
+        <ArrowLeftRight :size="14" />
+        {{ mode === 'standard' ? '高级模式' : '普通模式' }}
+      </button>
     </div>
   </div>
 </template>
 
 <script setup>
+import { ArrowLeftRight } from '@lucide/vue'
+
 defineProps({
   accounts: { type: Array, default: () => [] },
   account: { type: String, default: '' },
@@ -86,33 +94,9 @@ defineEmits(['account-change', 'mode-change', 'refresh'])
 }
 
 .mode-switch {
-  padding: 3px;
-  border-radius: 999px;
-  background: var(--vg-bg);
-  box-shadow: var(--vg-shadow-card);
-}
-
-.mode-switch :deep(.el-radio-button__inner) {
-  padding: 5px 13px;
-  border: none;
-  border-radius: 999px;
-  background: transparent;
-  box-shadow: none;
-  color: var(--vg-fg-3);
-  font-size: 12px;
-}
-
-.mode-switch :deep(.el-radio-button:first-child .el-radio-button__inner) {
-  border-radius: 999px 0 0 999px;
-}
-
-.mode-switch :deep(.el-radio-button:last-child .el-radio-button__inner) {
-  border-radius: 0 999px 999px 0;
-}
-
-.mode-switch :deep(.el-radio-button__original-radio:checked + .el-radio-button__inner) {
-  background: var(--vg-fg);
-  color: #fff;
-  box-shadow: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
 }
 </style>

@@ -9,6 +9,24 @@ from core.template_model import (
 
 
 class TemplateModelTests(unittest.TestCase):
+    def test_adjacent_functions_and_video_sources_survive_mode_switch(self):
+        segments = [{"type": "expr", "value": key} for key in ("nickname", "uid")]
+        blocks = [
+            {"type": "text", "segments": segments},
+            {"type": "video", "video_type": "hot"},
+            {"type": "video", "video_type": "liked"},
+            {"type": "video", "url": "https://www.douyin.com/video/1"},
+        ]
+        template = serialize_blocks(blocks)
+        parsed = parse_template(template)
+        self.assertTrue(parsed["ok"])
+        self.assertEqual(parsed["blocks"][0]["segments"], segments)
+        result = preview_template(template=template, context={"nickname": "好友", "uid": "123"})
+        text, hot, liked, fixed = result["messages"]
+        self.assertEqual(text["text"], "好友123")
+        self.assertEqual([hot["video_type"], liked["video_type"]], ["hot", "liked"])
+        self.assertEqual(fixed["url"], blocks[-1]["url"])
+
     def test_round_trip_standard_blocks(self):
         blocks = [
             {

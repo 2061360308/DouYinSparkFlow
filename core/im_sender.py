@@ -15,12 +15,15 @@
 from __future__ import annotations
 
 import logging
+import random
 import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
+
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from core.douyin_im import SEL_SEND_BTN_READY, _first_visible, _safe_click
 
@@ -89,16 +92,18 @@ JS_MARK_SHARE_PANEL = """(() => {
 JS_MARK_SHARE_ROW = """(name) => {
   const panel = document.querySelector('[__PANEL__="1"]');
   if (!panel) return 'no-panel';
-  const rows = [...panel.querySelectorAll('div')].filter(r =>
-    [...r.children].some(k => (k.innerText || '').trim() === '发送'));
-  if (!rows.length) return 'no-rows';
-  const norm = s => (s || '').replace(/\\s+/g, '');
-  const target = norm(name);
-  const hits = rows.filter(r => norm(r.innerText).includes(target));
+  const isAction = k => /^(发送|分享)$/.test((k.innerText || '').trim()) && k.getClientRects().length;
+  const target = name.trim();
+  if (!target) return 'missing-name';
+  const hits = [...panel.querySelectorAll('div')].filter(row => {
+    const children = [...row.children];
+    const info = children.find(child => !isAction(child) && child.innerText?.trim());
+    return children.some(isAction) && info?.innerText.trim().split('\\n')[0].trim() === target;
+  });
   if (!hits.length) return 'not-found';
-  hits.sort((a, b) => a.innerText.length - b.innerText.length);
+  if (hits.length !== 1) return 'ambiguous';
   const row = hits[0];
-  const btn = [...row.children].find(k => (k.innerText || '').trim() === '发送');
+  const btn = [...row.children].find(isAction);
   row.setAttribute('__ROW__', '1');
   if (btn) btn.setAttribute('__BTN__', '1');
   return 'ok';
@@ -431,6 +436,8 @@ def _share_to_friend(page, friend: str) -> str:
     except Exception as exc:
         logger.warning(f"[VIDEO] 分享面板搜索失败：{exc}")
     state = page.evaluate(JS_MARK_SHARE_ROW, friend)
+    if state == "ambiguous":
+        raise RuntimeError("分享列表有多个同名好友，已取消发送")
     if state != "ok":
         try:
             search.fill("")
@@ -439,7 +446,7 @@ def _share_to_friend(page, friend: str) -> str:
             pass
         for _ in range(10):
             state = page.evaluate(JS_MARK_SHARE_ROW, friend)
-            if state == "ok":
+            if state in ("ok", "ambiguous"):
                 break
             try:
                 page.evaluate(
@@ -463,7 +470,7 @@ def _share_to_friend(page, friend: str) -> str:
         toast = page.evaluate(JS_TOAST) or ""
     except Exception:
         pass
-    if toast and any(word in toast for word in ("成功", "已发送", "发送成功")):
+    if toast and any(word in toast for word in ("分享成功", "已发送", "发送成功", "已分享")):
         return "toast"
     try:
         row_text = page.evaluate(
@@ -474,21 +481,85 @@ def _share_to_friend(page, friend: str) -> str:
         )
     except Exception:
         row_text = {}
-    if row_text.get("btn") and row_text["btn"] != "发送":
+    if row_text.get("btn") in {"已发送", "已分享", "发送成功", "分享成功"}:
         return "button"
     raise RuntimeError(f"分享发送未确认（toast={toast!r}, btn={(row_text or {}).get('btn')!r}）")
 
 
-def share_video_to_friend(im: "DouyinIM", video_url: str, friend_name: str, timeout: float = 30.0) -> dict:
-    """把指定视频分享给好友（独立标签页，不污染聊天页）。"""
-    if not video_url or not friend_name:
-        return _make_result(False, False, reason="video_url/friend_name 不能为空")
+VIDEO_SOURCES = {
+    "hot": ("热门视频", "https://www.douyin.com/hot"),
+    "liked": ("我的喜欢", "https://www.douyin.com/user/self?showTab=like"),
+}
+VIDEO_LINK = re.compile(
+    r"https?://(?:(?:www\.|m\.)?douyin\.com/(?:share/)?video/\d+|v\.douyin\.com/[\w-]+)/?(?:[?#].*)?",
+    re.I | re.ASCII,
+)
+
+
+def _random_video(page, source: str, timeout: float) -> str:
+    """仅从当前账号选定的来源取样，不回退到推荐视频。"""
+    label, url = VIDEO_SOURCES[source]
+    if source == "liked":
+        # 个人主页上还会出现自己的作品和推荐，优先读取本页实际加载的喜欢列表。
+        try:
+            with page.expect_response(
+                lambda r: urlsplit(r.url).path.rstrip("/") == "/aweme/v1/web/aweme/favorite",
+                timeout=int(timeout * 1000),
+            ) as response:
+                page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        except PlaywrightTimeoutError:
+            # 页面缓存命中时仅在喜欢列表内部查找，不能从整个主页随机选。
+            selector = ':is([data-e2e="user-like-list"], [data-e2e="user-favorite-list"]) a[href*="/video/"]:visible'
+        else:
+            items = response.value.json().get("aweme_list") or []
+            ids = {
+                str(item.get("aweme_id")) for item in items
+                if item.get("video") and not item.get("images")
+                and re.fullmatch("[0-9]+", str(item.get("aweme_id")))
+            }
+            if not ids:
+                raise RuntimeError("我的喜欢中没有可分享的视频")
+            return "https://www.douyin.com/video/" + random.choice(sorted(ids))
+    else:
+        page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        selector = 'a[href*="/video/"]:visible'
+    links = page.locator(selector)
+    try:
+        links.first.wait_for(state="visible", timeout=int(timeout * 1000))
+    except PlaywrightTimeoutError as exc:
+        raise RuntimeError(f"{label}未加载或列表为空") from exc
+    candidates = set()
+    for index in range(2):
+        if index:
+            page.mouse.wheel(0, 1600)
+        page.wait_for_timeout(1000)
+        for href in links.evaluate_all("nodes => nodes.map(node => node.href)"):
+            match = re.fullmatch(r"https://www\.douyin\.com/video/([0-9]+)/?(?:[?#].*)?", href)
+            if match:
+                candidates.add(f"https://www.douyin.com/video/{match[1]}")
+    if not candidates:
+        raise RuntimeError(f"{label}中没有可分享的视频")
+    return random.choice(sorted(candidates))
+
+
+def share_video_to_friend(
+    im: "DouyinIM", video_url: str, friend_name: str, timeout: float = 30.0, *, source: str = ""
+) -> dict:
+    """在登录账号的独立标签页中选取并分享一条视频。"""
+    if not (friend_name or "").strip() or not (video_url or source in VIDEO_SOURCES):
+        return _make_result(False, False, reason="缺少视频来源或好友昵称")
+    if video_url and not VIDEO_LINK.fullmatch(video_url):
+        return _make_result(False, False, reason="无效的抖音视频链接")
     page = None
     attempted = False
     try:
         page = im.page.context.new_page()
+        if not video_url:
+            video_url = _random_video(page, source, timeout)
         page.goto(video_url, wait_until="domcontentloaded", timeout=60000)
         page.wait_for_timeout(2500)
+        if not VIDEO_LINK.fullmatch(page.url) or urlsplit(page.url).hostname == "v.douyin.com":
+            raise RuntimeError("未打开抖音视频详情页，已取消分享")
         _open_share_panel(page, int(timeout * 1000))
         attempted = True
         via = _share_to_friend(page, friend_name)

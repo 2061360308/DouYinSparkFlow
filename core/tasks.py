@@ -37,9 +37,12 @@ def _send_one(im, friend, message) -> dict:
             return {"ok": False, "safe_to_retry": False, "reason": "图片路径为空"}
         return im.send_image(message.path)
     if message.kind == "video":
-        if not message.url:
-            return {"ok": False, "safe_to_retry": False, "reason": "视频消息缺少 URL"}
-        return im.share_video_to_friend(message.url, friend.get("display") or "")
+        recipient = friend.get("display") or ""
+        if message.url:
+            return im.share_video_to_friend(message.url, recipient)
+        if message.video_type not in ("hot", "liked"):
+            return {"ok": False, "safe_to_retry": False, "reason": "请指定视频链接或选择热门视频、我的喜欢"}
+        return im.share_video_to_friend("", recipient, source=message.video_type)
     if message.kind == "sticker":
         return im.send_sticker(
             Sticker(
