@@ -13,7 +13,10 @@ from core.ai.config import AIConfig
 from core.ai.engine import ReplyEngine
 from core.ai.runner import run_account
 from core.douyin_im import JS_CHAT_MESSAGES
-from core.im_sender import JS_MARK_SHARE_ROW, share_video_to_friend, send_image, send_sticker, Sticker
+from core.im_sender import (
+    JS_MARK_SHARE_PANEL, JS_MARK_SHARE_ROW, JS_WATCH_SHARE, Sticker,
+    _random_video, _share_to_friend, send_image, send_sticker, share_video_to_friend,
+)
 
 
 @unittest.skipUnless(browser_binary().is_file(), '缺少 Chromium')
@@ -103,11 +106,60 @@ class MediaDeliveryTests(ChromiumCase):
         self.assertTrue(result["ok"], result)
         self.assertEqual(clicks, ["小明"])
 
+    def test_cached_likes_exclude_other_lists(self):
+        self.context.route("**/*", lambda route: route.fulfill(content_type="text/html", body="""
+            <a href="/video/111">推荐</a>
+            <div data-e2e="user-favorite-list"><a href="/video/222">收藏</a></div>
+            <div data-e2e="user-like-list"><a href="/video/333">喜欢</a></div>
+        """))
+        with patch("core.im_sender.random.choice", side_effect=lambda values: values[0]) as choose:
+            self.assertEqual(_random_video(self.page, "liked", 0.8), "https://www.douyin.com/video/333")
+            choose.assert_called_once_with(["https://www.douyin.com/video/333"])
+
     def test_liked_no_receipt_no_duplicate(self):
         result, clicks = self.share_fixture("panel.remove()", source="liked")
         self.assertEqual(result["delivery_state"], "uncertain", result)
         self.assertFalse(result["safe_to_retry"])
         self.assertEqual(clicks, ["小明"])
+
+    def test_search_and_recommendation_repeat_same_recipient(self):
+        # 网页会把搜索结果插在「分享给朋友」标题前，标题后仍留有推荐列表。
+        self.page.set_content("""
+            <section data-im-share-panel="1">
+              <input value="小明" placeholder="搜索" data-im-share-search="1">
+              <div id="results"><div>
+                <div><img src="data:,avatar"></div>
+                <div><div><span><span>小明</span></span><div>12</div></div></div>
+                <div onclick="this.innerText='捎句话'">分享</div>
+              </div></div>
+              <span>分享给朋友</span>
+              <div id="suggestions"><div>
+                <div><img src="data:,avatar"></div>
+                <div><div><span>小明</span><div>12</div></div></div>
+                <div>分享</div>
+              </div></div>
+            </section>
+        """)
+        self.assertEqual(self.page.evaluate(JS_MARK_SHARE_PANEL), "ok")
+        self.assertEqual(self.page.evaluate(JS_MARK_SHARE_ROW, "小明"), "ok")
+        self.assertEqual(self.page.locator('#results [data-im-share-btn]').count(), 1)
+        self.assertEqual(self.page.locator('#suggestions [data-im-share-btn]').count(), 0)
+        self.assertTrue(self.page.evaluate(JS_WATCH_SHARE))
+        self.assertEqual(_share_to_friend(self.page, timeout=2), "button")
+        self.assertEqual(self.page.locator('#suggestions').inner_text().splitlines()[-1], "分享")
+
+    def test_recommendations_never_resolve_ambiguous_or_missing_search(self):
+        row = "<div><span>小明</span><button>分享</button></div>"
+        for count, expected in [(0, "not-found"), (2, "ambiguous")]:
+            self.page.set_content(f"""
+                <section><input value="小明">
+                <div>{row * count}</div>
+                <span>分享给朋友</span>
+                <div>{row}</div></section>
+            """)
+            self.assertEqual(self.page.evaluate(JS_MARK_SHARE_PANEL), "ok")
+            self.assertEqual(self.page.evaluate(JS_MARK_SHARE_ROW, "小明"), expected)
+            self.assertEqual(self.page.locator("[data-im-share-btn]").count(), 0)
 
     def test_duplicate_names_not_attempted(self):
         result, clicks = self.share_fixture("", names=("小明", "小明"))

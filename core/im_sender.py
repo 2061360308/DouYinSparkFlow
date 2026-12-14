@@ -93,9 +93,10 @@ JS_MEDIA_STATE = """(() => {
 
 JS_MARK_SHARE_PANEL = r"""(() => {
   const visible = el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
-  document.querySelectorAll('[__PANEL__],[data-im-share-search]').forEach(el => {
+  document.querySelectorAll('[__PANEL__],[data-im-share-search],[data-im-share-heading]').forEach(el => {
     el.removeAttribute('__PANEL__');
     el.removeAttribute('data-im-share-search');
+    el.removeAttribute('data-im-share-heading');
   });
   for (const label of document.querySelectorAll('div,span,p,h2,h3')) {
     if (label.children.length || !visible(label) ||
@@ -107,6 +108,7 @@ JS_MARK_SHARE_PANEL = r"""(() => {
       if (p.querySelector('video, [data-e2e="video-share-icon-container"]') && !p.matches('[role=dialog]')) break;
       p.setAttribute('__PANEL__', '1');
       search.setAttribute('data-im-share-search', '1');
+      label.setAttribute('data-im-share-heading', '1');
       return 'ok';
     }
   }
@@ -127,8 +129,15 @@ JS_MARK_SHARE_ROW = r"""(name) => {
   const action = el => /^(发送|分享)$/.test(clean(el.innerText)) && visible(el);
   const actions = [...panel.querySelectorAll('div,span,button,a,[role=button]')]
     .filter(el => action(el) && ![...el.children].some(action));
+  // 搜索框 → 搜索结果 → 分享给朋友 → 推荐好友。推荐区可能重复显示同一人。
+  // 标题在输入框上方的旧版浮层不分区，仍需在整个浮层内唯一匹配。
+  const search = panel.querySelector('[data-im-share-search="1"]');
+  const heading = panel.querySelector('[data-im-share-heading="1"]');
+  const precedes = (a, b) => Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+  const searching = search && heading && clean(search.value) === target && precedes(search, heading);
   const hits = [];
   for (const leaf of actions) {
+    if (searching && !(precedes(search, leaf) && precedes(leaf, heading))) continue;
     const btn = leaf.closest('button,[role=button]') || leaf;
     if (!panel.contains(btn) || btn.matches(':disabled,[aria-disabled=true]')) continue;
     for (let row = btn.parentElement; row && row !== panel; row = row.parentElement) {
@@ -160,7 +169,13 @@ JS_WATCH_SHARE = r"""() => {
   const row = document.querySelector('[data-im-share-row="1"]');
   const btn = document.querySelector('[data-im-share-btn="1"]');
   if (!row || !btn || !row.contains(btn)) return false;
-  btn.addEventListener('click', () => { before = new Map(snapshot()); }, {capture:true, once:true});
+  const done = () => [...row.querySelectorAll('button,span,div,[role=button]')].some(el =>
+    el.getClientRects().length && /^(已发送|已分享|发送成功|分享成功|捎句话)$/.test(el.innerText.trim()));
+  let alreadyDone = false;
+  btn.addEventListener('click', () => {
+    before = new Map(snapshot());
+    alreadyDone = done();
+  }, {capture:true, once:true});
   const observer = new MutationObserver(() => {
     if (!before || window.__imShareResult === 'failed') return;
     for (const [el, text] of snapshot()) {
@@ -171,9 +186,7 @@ JS_WATCH_SHARE = r"""() => {
       }
       else if (/分享成功|发送成功|已分享|已发送/.test(text)) window.__imShareResult = 'toast';
     }
-    if (!window.__imShareResult && row.isConnected &&
-        [...row.querySelectorAll('button,span,div,[role=button]')].some(el =>
-          el.getClientRects().length && /^(已发送|已分享|发送成功|分享成功)$/.test(el.innerText.trim())))
+    if (!window.__imShareResult && row.isConnected && !alreadyDone && done())
       window.__imShareResult = 'button';
   });
   window.__imShareResult = '';
@@ -644,7 +657,7 @@ def _random_video(page, source: str, timeout: float) -> str:
                 page.goto(url, wait_until="domcontentloaded", timeout=60000)
         except PlaywrightTimeoutError:
             # 页面缓存命中时仅在喜欢列表内部查找，不能从整个主页随机选。
-            selector = ':is([data-e2e="user-like-list"], [data-e2e="user-favorite-list"]) a[href*="/video/"]:visible'
+            selector = '[data-e2e="user-like-list"] a[href*="/video/"]:visible'
         else:
             items = response.value.json().get("aweme_list") or []
             ids = {
