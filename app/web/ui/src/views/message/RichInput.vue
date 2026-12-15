@@ -36,8 +36,9 @@
 <script setup>
 import { ref, shallowRef } from 'vue'
 
-defineProps({
+const props = defineProps({
   placeholder: { type: String, default: '发送消息' },
+  emojiMap: { type: Object, default: () => ({}) },
 })
 const emit = defineEmits(['change', 'send', 'edit-function'])
 const editor = ref(null)
@@ -133,6 +134,36 @@ function insertNode(node) {
 
 function insertEmoji(item) {
   insertNode(makeEmoji(item))
+}
+
+function appendText(root, text) {
+  const pattern = /\[([^\]]+)\]/g
+  let cursor = 0
+  let match
+  while ((match = pattern.exec(text))) {
+    if (match.index > cursor) root.append(document.createTextNode(text.slice(cursor, match.index)))
+    const item = props.emojiMap[match[1]]
+    root.append(item ? makeEmoji(item) : document.createTextNode(match[0]))
+    cursor = match.index + match[0].length
+  }
+  if (cursor < text.length) root.append(document.createTextNode(text.slice(cursor)))
+}
+
+function setSegments(segments) {
+  savedRange = null
+  hovered.value = null
+  const root = editor.value
+  if (!root) return
+  root.innerHTML = ''
+  for (const segment of segments || []) {
+    if (segment.type === 'expr') {
+      const expr = String(segment.value || '').trim()
+      if (expr) root.append(makeFunction(expr, segment.label || expr, segment.meta || { type: 'raw' }))
+    } else if (segment.value) {
+      appendText(root, String(segment.value))
+    }
+  }
+  emit('change')
 }
 
 function insertFunction(expr, label, meta = null) {
@@ -256,7 +287,7 @@ function onPaste(event) {
   if (text) insertText(text)
 }
 
-defineExpose({ focus, clear, insertEmoji, insertFunction, replaceFunction, insertText, getSegments, isEmpty })
+defineExpose({ focus, clear, insertEmoji, insertFunction, replaceFunction, insertText, setSegments, getSegments, isEmpty })
 </script>
 
 <style scoped>

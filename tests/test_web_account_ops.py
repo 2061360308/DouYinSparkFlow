@@ -283,7 +283,7 @@ class ServiceConversationsTests(unittest.TestCase):
         service.save_config({
             "config": {
                 "run_time": "09:00:00", "tz": "Asia/Shanghai",
-                "message_template": "x", "hitokoto_types": ["文学"],
+                "message_template": "x",
                 "accounts": [
                     {"username": "盖瑞", "unique_id": "abc123", "cookies": "[]", "targets": []}
                 ],

@@ -13,15 +13,17 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
+import traceback
 import uuid
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 
+from app import events
 from app.config import env_store, notify_spec, profile_store, settings
 from app.config.models import (
-    HITOKOTO_OPTIONS as HITOKOTO_OPTIONS_ALL,
     LOG_LEVEL_OPTIONS,
     TZ_OPTIONS,
     Account,
@@ -33,8 +35,7 @@ from core.ai.config import AIConfig
 from core.emoji import find_dynamic, list_default, list_dynamic
 from app.paths import APP_DIR, ENV_FILE
 from app.util import open_in_system
-from utils.hitokoto import request_hitokoto
-from utils.logger import LOG_FILE as TASK_LOG
+from utils.logger import LOG_FILE as TASK_LOG, setup_logger
 
 # 数值型配置的取值范围（界面渲染与保存时的 clamp 共用）
 RANGES = {
@@ -112,7 +113,6 @@ class ConfigService:
             "config": self._config_to_dict(),
             "options": {
                 "tz_options": list(TZ_OPTIONS),
-                "hitokoto_options": list(HITOKOTO_OPTIONS_ALL),
                 "log_level_options": list(LOG_LEVEL_OPTIONS),
                 "ranges": {key: list(value) for key, value in RANGES.items()},
                 "notify_types": [dict(item) for item in notify_spec.NOTIFY_TYPES],
@@ -133,7 +133,6 @@ class ConfigService:
             "run_time": config.run_time,
             "tz": config.tz,
             "message_template": config.message_template,
-            "hitokoto_types": list(config.hitokoto_types),
             "browser_action_timeout": int(config.browser_action_timeout),
             "im_scan_timeout": int(config.im_scan_timeout),
             "im_ready_timeout": int(config.im_ready_timeout),
@@ -237,11 +236,6 @@ class ConfigService:
             run_time=str(data.get("run_time") or "09:00:00") or "09:00:00",
             tz=str(data.get("tz") or "Asia/Shanghai") or "Asia/Shanghai",
             message_template=str(data.get("message_template") or ""),
-            hitokoto_types=[
-                str(item)
-                for item in (data.get("hitokoto_types") or [])
-                if str(item).strip()
-            ],
             browser_action_timeout=clamp(
                 data.get("browser_action_timeout"),
                 *RANGES["browser_action_timeout"],
@@ -478,7 +472,10 @@ class Service:
         self.desktop = DesktopActions(web_mode)
         self.logs = LogService(web_mode)
         self.env_path = self.config_service.env_path
-        self._hitokoto_preview_cache = ("", 0.0)
+        self._preview_expr_cache: dict[str, tuple[str, float]] = {}
+        self._test_send_lock = threading.Lock()
+        self._test_send_thread = None
+        self.test_send_event = None
 
     @property
     def config(self) -> Config:
@@ -513,6 +510,8 @@ class Service:
             context=payload.get("context") or {},
             now=_parse_now(payload.get("now")),
             hitokoto_text=self._preview_hitokoto(),
+            news_text=self._preview_news(),
+            weather_text=self._preview_weather(),
             apply_conditions=bool(payload.get("apply_conditions")),
         )
         for message in result.get("messages") or []:
@@ -528,16 +527,41 @@ class Service:
                     message["preview_url"] = self._emoji_file_url(path, "dynamic")
         return result
 
-    def refresh_preview_hitokoto(self, _payload=None) -> dict:
-        text = request_hitokoto(timeout=10)
-        self._hitokoto_preview_cache = (text, time.monotonic())
-        return {"text": text}
+    def preview_function_value(self, payload) -> dict:
+        from core.msg_builder import render_expression_text
+
+        payload = payload or {}
+        expr = str(payload.get("expr") or "").strip()
+        if not expr:
+            return {"text": ""}
+        context = payload.get("context") or {}
+        now_value = str(payload.get("now") or "").strip()
+        cache_key = json.dumps(
+            {"expr": expr, "context": context, "now": now_value},
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        cached = self._preview_expr_cache.get(cache_key)
+        now = time.monotonic()
+        if cached and now - cached[1] < 300:
+            return {"text": cached[0], "cached": True}
+        text = render_expression_text(
+            expr,
+            context=context,
+            now=_parse_now(now_value),
+        )
+        if text and not text.startswith("[error]"):
+            self._preview_expr_cache[cache_key] = (text, now)
+        return {"text": text, "cached": False}
 
     def _preview_hitokoto(self) -> str:
-        text, cached_at = self._hitokoto_preview_cache
-        if text and time.monotonic() - cached_at < 300:
-            return text
-        return text or "每日一言预览（点击刷新）"
+        return "正在加载一言…"
+
+    def _preview_news(self) -> str:
+        return "正在加载热点新闻…"
+
+    def _preview_weather(self) -> str:
+        return "正在加载天气…"
 
     def emoji_catalog(self, payload=None) -> dict:
         kind = str((payload or {}).get("kind") or "").strip()
@@ -645,6 +669,134 @@ class Service:
         if not ok:
             raise AppError(message)
         return {"ok": True}
+
+    # -- 消息模板测试发送 ---------------------------------------------------
+    def message_template_test_send(self, payload) -> dict:
+        """用当前模板内容向指定账号下的单个好友立即发起一次后台发送。"""
+        payload = payload or {}
+        unique_id = str(payload.get("unique_id") or "").strip()
+        friend = str(payload.get("friend") or "").strip()
+        if not unique_id:
+            raise AppError("请选择账号")
+        if not friend:
+            raise AppError("请选择好友")
+
+        template = payload.get("template")
+        if template is None:
+            template = self.config.message_template
+        template = str(template)
+        if not template.strip():
+            raise AppError("当前消息模板为空，无法测试发送")
+
+        account = next(
+            (
+                item
+                for item in self.config.accounts
+                if str(item.unique_id or "").strip().casefold() == unique_id.casefold()
+            ),
+            None,
+        )
+        if account is None:
+            raise AppError(f"未找到账号「{unique_id}」，请先保存账号配置")
+        raw_cookies = str(account.cookies or "").strip()
+        try:
+            cookies = json.loads(raw_cookies)
+        except Exception:
+            raise AppError("该账号 Cookies 不是合法 JSON，请先刷新登录信息") from None
+        if not isinstance(cookies, list) or not cookies:
+            raise AppError("该账号没有可用的 Cookies，请先刷新登录信息")
+        cookie_items = [dict(item) for item in cookies if isinstance(item, dict)]
+        if not cookie_items:
+            raise AppError("该账号没有可用的 Cookies，请先刷新登录信息")
+
+        from utils.config import sanitize_cookies
+
+        cookie_items = sanitize_cookies(cookie_items)
+        username = str(account.username or unique_id)
+        snapshot = {
+            "username": username,
+            "unique_id": str(account.unique_id or unique_id).strip(),
+            "fingerprint": str(account.fingerprint or "").strip(),
+            "cookies": cookie_items,
+        }
+        with self._test_send_lock:
+            if self._test_send_thread is not None and self._test_send_thread.is_alive():
+                raise AppError("已有测试发送任务正在执行，请等待完成")
+            thread = threading.Thread(
+                target=self._run_test_send,
+                args=(snapshot, friend, template),
+                daemon=True,
+                name=f"test-send-{snapshot['unique_id']}",
+            )
+            self._test_send_thread = thread
+            thread.start()
+        return {
+            "started": True,
+            "username": username,
+            "unique_id": snapshot["unique_id"],
+            "friend": friend,
+            "message": f"开始向「{friend}」测试发送",
+        }
+
+    def _run_test_send(self, account: dict, friend: str, template: str) -> None:
+        from core import tasks
+
+        logger = setup_logger(level=self.config.log_level or "Info")
+        browser = None
+        payload = {
+            "ok": False,
+            "username": account.get("username") or account.get("unique_id") or "",
+            "unique_id": account.get("unique_id") or "",
+            "friend": friend,
+            "message": "",
+        }
+        try:
+            browser = tasks.get_browser(account.get("fingerprint") or None)
+            if browser is None:
+                raise RuntimeError("浏览器启动失败")
+            result = tasks.do_user_task(
+                browser,
+                account.get("username") or account.get("unique_id") or "",
+                account.get("cookies") or [],
+                [friend],
+                unique_id=account.get("unique_id") or "",
+                fingerprint=account.get("fingerprint") or "",
+                message_template=template,
+            )
+            result = result or {}
+            if result.get("ok"):
+                if int(result.get("sent_ok") or 0) > 0:
+                    payload["ok"] = True
+                    payload["message"] = f"测试消息已发送给「{friend}」"
+                elif int(result.get("sent_uncertain") or 0) > 0:
+                    payload["message"] = f"测试发送结果待确认：{friend}，请检查聊天记录"
+                else:
+                    missing = result.get("missing") or []
+                    if missing:
+                        payload["message"] = f"未找到好友：{'、'.join(str(x) for x in missing)}"
+                    elif int(result.get("sent_fail") or 0) > 0:
+                        payload["message"] = f"测试消息发送失败：{friend}"
+                    else:
+                        payload["message"] = (
+                            f"测试发送未确认成功：{result.get('reason') or friend}"
+                        )
+            else:
+                payload["message"] = f"测试发送失败：{result.get('reason') or '任务失败'}"
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"测试发送异常：{traceback.format_exc()}")
+            payload["message"] = f"测试发送失败：{type(exc).__name__}: {exc}"
+        finally:
+            if browser is not None:
+                try:
+                    browser.close()
+                except Exception:
+                    logger.warning(traceback.format_exc())
+        callback = self.test_send_event
+        if callback is not None:
+            try:
+                callback(payload)
+            except Exception:
+                logger.warning(traceback.format_exc())
 
     # -- Docker/web 控制台状态 ---------------------------------------------
     def console_status(self, _payload=None) -> dict:
@@ -795,6 +947,7 @@ def make_bridge(bridge, worker_factory=None, web_mode: bool = False) -> "Account
 
     env_override = os.getenv("CONSOLE_ENV_FILE", "").strip() or None
     service = Service(env_path=env_override, web_mode=web_mode)
+    service.test_send_event = lambda payload: bridge.emit(events.MESSAGE_TEST_SEND, payload)
     ops = AccountOperator(bridge, worker_factory=worker_factory, login_headless=web_mode)
     from app.ai_chat import ChatController
     ops.ai_chat = ChatController()
@@ -815,8 +968,9 @@ def make_bridge(bridge, worker_factory=None, web_mode: bool = False) -> "Account
         message_template_parse=service.message_template_parse,
         message_template_serialize=service.message_template_serialize,
         message_template_preview=service.message_template_preview,
+        message_template_test_send=service.message_template_test_send,
         emoji_catalog=service.emoji_catalog,
-        refresh_preview_hitokoto=service.refresh_preview_hitokoto,
+        preview_function_value=service.preview_function_value,
         save_message_media=service.save_message_media,
         account_login_start=ops.login_start,
         account_conversations_start=ops.conversations_start,

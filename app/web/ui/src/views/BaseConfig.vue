@@ -20,16 +20,6 @@
         </select>
       </div>
 
-      <div class="field">
-        <label class="label">一言类型</label>
-        <div class="checkbox-row">
-          <label v-for="t in options.hitokoto_options" :key="t" class="checkbox-item">
-            <input type="checkbox" :value="t" v-model="config.hitokoto_types" @change="emitChange">
-            <span>{{ t }}</span>
-          </label>
-        </div>
-      </div>
-
     </div>
 
     <Notifications

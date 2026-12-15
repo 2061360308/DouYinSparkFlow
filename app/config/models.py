@@ -14,20 +14,6 @@ from core.ai.config import AIConfig
 # ---------------------------------------------------------------------------
 # 可选项
 # ---------------------------------------------------------------------------
-HITOKOTO_OPTIONS = [
-    "动画",
-    "漫画",
-    "游戏",
-    "文学",
-    "原创",
-    "来自网络",
-    "影视",
-    "诗词",
-    "哲学",
-    "抖机灵",
-    "其他",
-]
-
 TZ_OPTIONS = ["Asia/Shanghai", "Asia/Hong_Kong", "Asia/Tokyo", "UTC"]
 
 # utils/logger.py::resolve_log_level 会做 lower() 映射，所以这里保持页面的写法
@@ -39,8 +25,7 @@ LOG_LEVEL_OPTIONS = ["Debug", "Info", "Warning", "Error"]
 DEFAULT_PROXY_ADDRESS = ""
 DEFAULT_RUN_TIME = "09:00:00"
 DEFAULT_TZ = "Asia/Shanghai"
-DEFAULT_MESSAGE_TEMPLATE = "[盖瑞]今日火花[加一]\n—— [右边] 每日一言 [左边] ——\n[API]"
-DEFAULT_HITOKOTO_TYPES = ["文学", "影视", "诗词", "哲学"]
+DEFAULT_MESSAGE_TEMPLATE = '{{ text("[盖瑞]今日火花[加一]\\n—— [右边] 每日一言 [左边] ——\\n" ~ (hitokoto()), strip=False) }}'
 DEFAULT_BROWSER_ACTION_TIMEOUT = 120
 DEFAULT_IM_SCAN_TIMEOUT = 120
 DEFAULT_IM_READY_TIMEOUT = 120
@@ -69,7 +54,6 @@ BASE_ENV_KEYS = [
     "CRON_SECOND",
     "TZ",
     "MESSAGE_TEMPLATE",
-    "HITOKOTO_TYPES",
     "BROWSER_ACTION_TIMEOUT",
     "IM_SCAN_TIMEOUT",
     "IM_READY_TIMEOUT",
@@ -210,7 +194,6 @@ class Config:
     tz: str = DEFAULT_TZ
     # 内存里保存真实换行，写盘时才转成字面 \n
     message_template: str = DEFAULT_MESSAGE_TEMPLATE
-    hitokoto_types: list = field(default_factory=lambda: list(DEFAULT_HITOKOTO_TYPES))
     browser_action_timeout: int = DEFAULT_BROWSER_ACTION_TIMEOUT
     im_scan_timeout: int = DEFAULT_IM_SCAN_TIMEOUT
     im_ready_timeout: int = DEFAULT_IM_READY_TIMEOUT
@@ -248,9 +231,6 @@ class Config:
             "CRON_SECOND": second,
             "TZ": self.tz or DEFAULT_TZ,
             "MESSAGE_TEMPLATE": template,
-            "HITOKOTO_TYPES": json.dumps(
-                self.hitokoto_types or [], ensure_ascii=False, separators=(",", ":")
-            ),
             "BROWSER_ACTION_TIMEOUT": str(int(self.browser_action_timeout)),
             "IM_SCAN_TIMEOUT": str(int(self.im_scan_timeout)),
             "IM_READY_TIMEOUT": str(int(self.im_ready_timeout)),
@@ -326,13 +306,6 @@ class Config:
             text("CRON_SECOND", split_run_time(DEFAULT_RUN_TIME)[2]),
         )
 
-        try:
-            hitokoto = json.loads(text("HITOKOTO_TYPES", "[]") or "[]")
-        except json.JSONDecodeError:
-            hitokoto = list(DEFAULT_HITOKOTO_TYPES)
-        if not isinstance(hitokoto, list) or not hitokoto:
-            hitokoto = list(DEFAULT_HITOKOTO_TYPES)
-
         notifications = _parse_notifications(text("NOTIFY", "[]"))
 
         return cls(
@@ -348,7 +321,6 @@ class Config:
             message_template=text("MESSAGE_TEMPLATE", DEFAULT_MESSAGE_TEMPLATE)
             .replace("\\r\\n", "\\n")
             .replace("\\n", "\n"),
-            hitokoto_types=[str(item) for item in hitokoto],
             browser_action_timeout=number(
                 "BROWSER_ACTION_TIMEOUT", DEFAULT_BROWSER_ACTION_TIMEOUT,
                 *BROWSER_ACTION_TIMEOUT_RANGE
@@ -390,8 +362,6 @@ def validate(config: Config) -> list:
         issues.append(("错误", f"执行时间格式应为 HH:MM:SS，当前是「{config.run_time}」"))
     if not config.message_template.strip():
         issues.append(("错误", "消息模板不能为空"))
-    if not config.hitokoto_types:
-        issues.append(("警告", "一言类型一个都没勾选，[API] 可能拿不到内容"))
     if not config.accounts:
         issues.append(("错误", "至少要有一个账户"))
 

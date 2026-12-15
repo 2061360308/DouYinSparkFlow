@@ -4,6 +4,8 @@ import threading
 import time
 import unittest
 from unittest.mock import MagicMock, patch
+from pathlib import Path
+from types import SimpleNamespace
 
 from app.config.models import Account, Config
 from app.paths import browser_binary
@@ -11,11 +13,14 @@ from core.ai.config import AIConfig
 from core.ai.engine import ReplyEngine
 from core.ai.runner import run_account
 from core.douyin_im import JS_CHAT_MESSAGES
-from core.im_sender import JS_MARK_SHARE_ROW
+from core.im_sender import (
+    JS_MARK_SHARE_PANEL, JS_MARK_SHARE_ROW, JS_WATCH_SHARE, Sticker,
+    _random_video, _share_to_friend, send_image, send_sticker, share_video_to_friend,
+)
 
 
 @unittest.skipUnless(browser_binary().is_file(), '缺少 Chromium')
-class MediaMessageTests(unittest.TestCase):
+class ChromiumCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         from playwright.sync_api import sync_playwright
@@ -27,6 +32,209 @@ class MediaMessageTests(unittest.TestCase):
         cls.browser.close()
         cls.pw.stop()
 
+
+class MediaDeliveryTests(ChromiumCase):
+    def setUp(self):
+        from cloakbrowser.human import HumanConfig, patch_context
+
+        self.context = self.browser.new_context()
+        patch_context(self.context, HumanConfig(mistype_chance=0))
+        self.addCleanup(self.context.close)
+        self.page = self.context.new_page()
+        self.im = SimpleNamespace(page=self.page, mon=SimpleNamespace(sends=[]),
+                                  snapshot_send_state=lambda: (0, {"count": 0}), editor=lambda: None)
+
+    def share_fixture(self, outcome, names=("小明二", "小明"), source="", link=None):
+        clicks = []
+        self.context.expose_function("recordClick", lambda name: clicks.append(name))
+        # 只有路由模拟页面，绝不向抖音发出请求。
+        def serve(route):
+            url = route.request.url
+            if url.endswith("/hot"):
+                return route.fulfill(content_type="text/html", body='<a href="/video/123">hot</a>')
+            if "showTab=like" in url:
+                return route.fulfill(content_type="text/html", body='<script>fetch("/aweme/v1/web/aweme/favorite/")</script>')
+            if "favorite/" in url:
+                return route.fulfill(json={"aweme_list": [{"aweme_id": "123", "video": {"duration": 5}}]})
+            if "v.douyin.com" in url:
+                return route.fulfill(status=302, headers={"Location":"https://www.douyin.com/video/123"})
+            if "/video/123" not in url:
+                return route.abort()
+            html = """<meta charset="utf-8">
+              <div hidden><span>分享给朋友</span><input></div>
+              <button hidden data-e2e="video-share-icon-container">隐藏</button>
+              <button data-e2e="video-share-icon-container" onmouseenter="panel.hidden=false">分享</button>
+              <div data-e2e="toast">分享成功</div>
+              <section id="panel" hidden><span>分享给朋友</span><input placeholder="搜索">
+              <div id="rows"></div></section>
+              <script>
+                document.querySelector('#panel input').oninput = () => setTimeout(() => {
+                  rows.replaceChildren();
+                  for (const name of NAMES) {
+                    const item = document.createElement('li');
+                    item.innerHTML = '<div><span>' + name + '</span><small>583</small></div>' +
+                      '<div><button><span>分享</span></button></div>';
+                    rows.append(item);
+                    item.querySelector('button').onclick = function() {
+                      recordClick(name);
+                      OUTCOME
+                    }
+                  }
+                }, 300);
+              </script>"""
+            route.fulfill(content_type="text/html", body=html.replace("NAMES", json.dumps(names)).replace("OUTCOME", outcome))
+        self.context.route("**/*", serve)
+        url = link or ("" if source else "https://www.douyin.com/video/123")
+        result = share_video_to_friend(self.im, url, "小明", timeout=1.5, source=source)
+        self.assertEqual(self.context.pages, [self.page])
+        return result, clicks
+
+    def test_short_link_and_transient_toast(self):
+        result, clicks = self.share_fixture("""
+          panel.remove();
+          const toast = document.createElement('div');
+          toast.setAttribute('role','alert');
+          toast.innerText = '分享成功';
+          document.body.append(toast);
+          setTimeout(() => toast.remove(), 60);
+        """, link="https://v.douyin.com/test/")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(clicks, ["小明"])
+
+    def test_hot_video_button_replaced(self):
+        result, clicks = self.share_fixture("this.outerHTML = '<span>已分享</span>'", source="hot")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(clicks, ["小明"])
+
+    def test_cached_likes_exclude_other_lists(self):
+        self.context.route("**/*", lambda route: route.fulfill(content_type="text/html", body="""
+            <a href="/video/111">推荐</a>
+            <div data-e2e="user-favorite-list"><a href="/video/222">收藏</a></div>
+            <div data-e2e="user-like-list"><a href="/video/333">喜欢</a></div>
+        """))
+        with patch("core.im_sender.random.choice", side_effect=lambda values: values[0]) as choose:
+            self.assertEqual(_random_video(self.page, "liked", 0.8), "https://www.douyin.com/video/333")
+            choose.assert_called_once_with(["https://www.douyin.com/video/333"])
+
+    def test_liked_no_receipt_no_duplicate(self):
+        result, clicks = self.share_fixture("panel.remove()", source="liked")
+        self.assertEqual(result["delivery_state"], "uncertain", result)
+        self.assertFalse(result["safe_to_retry"])
+        self.assertEqual(clicks, ["小明"])
+
+    def test_search_and_recommendation_repeat_same_recipient(self):
+        # 网页会把搜索结果插在「分享给朋友」标题前，标题后仍留有推荐列表。
+        self.page.set_content("""
+            <section data-im-share-panel="1">
+              <input value="小明" placeholder="搜索" data-im-share-search="1">
+              <div id="results"><div>
+                <div><img src="data:,avatar"></div>
+                <div><div><span><span>小明</span></span><div>12</div></div></div>
+                <div onclick="this.innerText='捎句话'">分享</div>
+              </div></div>
+              <span>分享给朋友</span>
+              <div id="suggestions"><div>
+                <div><img src="data:,avatar"></div>
+                <div><div><span>小明</span><div>12</div></div></div>
+                <div>分享</div>
+              </div></div>
+            </section>
+        """)
+        self.assertEqual(self.page.evaluate(JS_MARK_SHARE_PANEL), "ok")
+        self.assertEqual(self.page.evaluate(JS_MARK_SHARE_ROW, "小明"), "ok")
+        self.assertEqual(self.page.locator('#results [data-im-share-btn]').count(), 1)
+        self.assertEqual(self.page.locator('#suggestions [data-im-share-btn]').count(), 0)
+        self.assertTrue(self.page.evaluate(JS_WATCH_SHARE))
+        self.assertEqual(_share_to_friend(self.page, timeout=2), "button")
+        self.assertEqual(self.page.locator('#suggestions').inner_text().splitlines()[-1], "分享")
+
+    def test_recommendations_never_resolve_ambiguous_or_missing_search(self):
+        row = "<div><span>小明</span><button>分享</button></div>"
+        for count, expected in [(0, "not-found"), (2, "ambiguous")]:
+            self.page.set_content(f"""
+                <section><input value="小明">
+                <div>{row * count}</div>
+                <span>分享给朋友</span>
+                <div>{row}</div></section>
+            """)
+            self.assertEqual(self.page.evaluate(JS_MARK_SHARE_PANEL), "ok")
+            self.assertEqual(self.page.evaluate(JS_MARK_SHARE_ROW, "小明"), expected)
+            self.assertEqual(self.page.locator("[data-im-share-btn]").count(), 0)
+
+    def test_duplicate_names_not_attempted(self):
+        result, clicks = self.share_fixture("", names=("小明", "小明"))
+        self.assertEqual(result["delivery_state"], "not_sent")
+        self.assertIn("同名", result["reason"])
+        self.assertEqual(clicks, [])
+
+    def test_delayed_sticker_panel_close_clicks_once(self):
+        self.page.set_content("""
+            <button title="表情" onclick="panel.hidden=false">表情</button>
+            <div class="componentsemojiemojiPanel" id="panel" hidden>
+              <div class="emojiEmojiItememojiItem">
+                <button data-apm-action="EmojiItem" onclick="send()">表情图</button>
+                <div class="emojiEmojiItememojiItemDesc">续火花</div>
+              </div>
+            </div>
+            <script>
+              window.clicks = 0;
+              function send() {
+                clicks++;
+                setTimeout(() => {
+                  panel.hidden = true;
+                  document.body.insertAdjacentHTML('beforeend',
+                    '<div class="MessageBoxContentisFromMe"><div data-e2e="msg-item-content"><img></div></div>');
+                }, 850);
+              }
+            </script>
+        """)
+        result = send_sticker(self.im, Sticker("续火花"), timeout=3)
+        self.assertEqual(self.page.evaluate("clicks"), 1)
+        self.assertTrue(result["ok"], result)
+
+    def test_closed_sticker_panel_alone_does_not_confirm(self):
+        self.page.set_content("""
+            <button title="表情" onclick="panel.hidden=false">表情</button>
+            <div class="componentsemojiemojiPanel" id="panel" hidden>
+              <div class="emojiEmojiItememojiItem" onclick="panel.hidden=true">
+                <div class="emojiEmojiItememojiItemDesc">续火花</div>
+              </div>
+            </div>
+        """)
+        result = send_sticker(self.im, Sticker("续火花"), timeout=1)
+        self.assertEqual(result["delivery_state"], "uncertain", result)
+        self.assertFalse(result["safe_to_retry"])
+
+    def test_image_only_clicks_confirmation_in_visible_modal(self):
+        self.page.set_content("""
+            <input type="file" accept="image/*" onchange="modal.hidden=false">
+            <button data-apm-action="发送" onclick="wrong++">聊天发送</button>
+            <div class="MsgInputSendFileModalbox" id="modal" hidden>
+              <button data-apm-action="发送" onclick="send()">发送</button>
+            </div>
+            <script>
+              window.wrong = 0;
+              window.clicks = 0;
+              function send() {
+                clicks++;
+                modal.remove();
+                document.body.insertAdjacentHTML('beforeend',
+                  '<div class="MessageBoxContentisFromMe"><div data-e2e="msg-item-content"><img></div></div>');
+              }
+            </script>
+        """)
+        result = send_image(self.im, Path(__file__).resolve().parents[1] / "app/logo.png", timeout=2)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.page.evaluate("[clicks,wrong]"), [1, 0])
+
+    def test_image_without_preview_does_not_press_enter(self):
+        self.page.set_content('<input type="file" accept="image/*">')
+        result = send_image(self.im, Path(__file__).resolve().parents[1] / "app/logo.png", timeout=0.25)
+        self.assertFalse(result["ok"])
+        self.assertIn("未就绪", result["reason"])
+
+
+class MediaMessageTests(ChromiumCase):
     def read(self, fixtures, include_media=True):
         page = self.browser.new_page()
         try:
@@ -55,6 +263,9 @@ class MediaMessageTests(unittest.TestCase):
 
                 for names, result in [
                     (["好友二"], "not-found"),
+                    (["<span>好友</span>二"], "not-found"),
+                    (["<span>好</span>友"], "ok"),
+                    (["其他人<br>好友"], "not-found"),
                     (["好友", "好友"], "ambiguous"),
                     (["好友二", "好友"], "ok"),
                 ]:

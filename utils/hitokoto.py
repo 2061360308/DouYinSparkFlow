@@ -2,8 +2,6 @@ import re
 
 import requests
 
-from utils.config import get_config
-
 hitokotoApi = "https://v1.hitokoto.cn/"
 
 allHitokotoTypes = {
@@ -24,11 +22,10 @@ allHitokotoTypes = {
 def request_hitokoto(types=None, timeout=10):
     """请求一言 API 获取一句话。
 
-    types 可以是逗号分隔的中文类型/代码，或列表；为空时使用配置。
+    types 可以是逗号分隔的中文类型/代码，或列表；为空时不筛选类型。
+    类型由调用方（函数参数）控制，不读取全局配置。
     """
-    config = get_config()
-
-    selected = config.get("hitokotoTypes", []) if types is None else types
+    selected = [] if types is None else types
     if isinstance(selected, str):
         selected = [item.strip() for item in selected.replace("，", ",").split(",") if item.strip()]
     codes = []

@@ -159,6 +159,31 @@ class TaskDeliveryTests(unittest.TestCase):
         self.reselect.assert_not_called()
         self.assertEqual(result["sent_fail"], 1)
 
+    def test_message_template_override_is_used_for_build_messages(self):
+        browser = Mock()
+        im = Mock()
+        im.wait_ready.return_value = {"status": STATUS_READY}
+        im.iter_find_and_select.return_value = iter([
+            {"display": "测试好友", "conv_id": "1", "reselect": Mock()},
+        ])
+        im.type_and_send.return_value = {"ok": True, "delivery_state": "confirmed"}
+        im.last_scan = {}
+        im.fold_groups.return_value = {}
+        with patch.object(tasks, "DouyinIM", return_value=im), patch.object(
+            tasks,
+            "build_messages",
+            return_value=[TemplateMessage(kind="text", content="测试消息")],
+        ) as build:
+            result = tasks.do_user_task(
+                browser, "测试账号", [], ["测试好友"],
+                unique_id="acc-1",
+                message_template="{{ text('自定义模板') }}",
+            )
+        self.assertTrue(result["ok"])
+        build.assert_called_once()
+        self.assertEqual(build.call_args.kwargs["template"], "{{ text('自定义模板') }}")
+        self.assertEqual(build.call_args.kwargs["context"]["account_unique_id"], "acc-1")
+
     def test_notification_contains_uncertain_count_and_recipient(self):
         result = {"ok": True, "sent_ok": 4, "sent_fail": 1, "sent_uncertain": 1, "uncertain": ["测试好友"]}
         with patch.dict(tasks.config, {"notifications": [{"type": "test"}]}), patch("core.notify.send_all", return_value=[]) as send:

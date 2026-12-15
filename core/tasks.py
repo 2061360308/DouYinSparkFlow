@@ -37,12 +37,17 @@ def _send_one(im, friend, message) -> dict:
             return {"ok": False, "safe_to_retry": False, "reason": "图片路径为空"}
         return im.send_image(message.path)
     if message.kind == "video":
+        from core.video_pool import is_video_source
+
         recipient = friend.get("display") or ""
         if message.url:
             return im.share_video_to_friend(message.url, recipient)
-        if message.video_type not in ("hot", "liked"):
-            return {"ok": False, "safe_to_retry": False, "reason": "请指定视频链接或选择热门视频、我的喜欢"}
-        return im.share_video_to_friend("", recipient, source=message.video_type)
+        if not is_video_source(message.video_type):
+            return {"ok": False, "safe_to_retry": False, "reason": "请指定视频链接或选择有效的视频来源"}
+        kwargs = {"source": message.video_type}
+        if message.tags:
+            kwargs["tags"] = list(message.tags)
+        return im.share_video_to_friend("", recipient, **kwargs)
     if message.kind == "sticker":
         return im.send_sticker(
             Sticker(
@@ -66,7 +71,7 @@ def _send_with_retry(im, friend, message) -> dict:
     return result
 
 
-def do_user_task(browser, username, cookies, targets, unique_id='', fingerprint=''):
+def do_user_task(browser, username, cookies, targets, unique_id='', fingerprint='', message_template=None):
     """一个账号的完整流程：门禁 → 滚动找人 → 发送 → 回执确认。
 
     实现委托给 `core.douyin_im.DouyinIM`：
@@ -133,7 +138,10 @@ def do_user_task(browser, username, cookies, targets, unique_id='', fingerprint=
         # 生成器：yield 出来的那一刻，对应好友的会话已经被选中
         for friend in im.iter_find_and_select(targets):
             logger.debug(f"账号 {username} 已选中好友 {friend['display']}，准备发送")
-            messages = build_messages(context=_friend_context(friend, unique_id))
+            messages = build_messages(
+                template=message_template,
+                context=_friend_context(friend, unique_id),
+            )
             if not messages:
                 logger.warning(
                     f"账号 {username} → {friend['display']} 消息模板没有生成可发送内容"
@@ -240,7 +248,6 @@ def runTasks():
         return 1
     logger.debug(f"当前配置如下：")
     logger.debug(f"消息模板: {config.get('messageTemplate', '未找到消息模板')}")
-    logger.debug(f"一言类型: {config['hitokotoTypes']}")
     for user in userData:
         logger.debug(
             f"用户: {user.get('username', '未知用户')}, 目标好友: {user['targets']}"
