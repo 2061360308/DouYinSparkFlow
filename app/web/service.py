@@ -510,6 +510,8 @@ class Service:
             context=payload.get("context") or {},
             now=_parse_now(payload.get("now")),
             hitokoto_text=self._preview_hitokoto(),
+            news_text=self._preview_news(),
+            weather_text=self._preview_weather(),
             apply_conditions=bool(payload.get("apply_conditions")),
         )
         for message in result.get("messages") or []:
@@ -554,6 +556,12 @@ class Service:
 
     def _preview_hitokoto(self) -> str:
         return "正在加载一言…"
+
+    def _preview_news(self) -> str:
+        return "正在加载热点新闻…"
+
+    def _preview_weather(self) -> str:
+        return "正在加载天气…"
 
     def emoji_catalog(self, payload=None) -> dict:
         kind = str((payload or {}).get("kind") or "").strip()

@@ -31,6 +31,8 @@ from app import paths
 from utils.config import get_config
 from utils.hitokoto import request_hitokoto
 from utils.logger import setup_logger
+from utils.news import request_news
+from utils.weather import request_weather
 
 logger = setup_logger("msg_builder", level=get_config().get("logLevel", "Info"))
 
@@ -58,7 +60,7 @@ DISALLOWED_FILTERS = {
 MAX_RANGE = 1000
 DEFAULT_MAX_MESSAGES = 5
 MAX_MESSAGES_UPPER = 20
-NETWORK_FUNCTIONS = {"hitokoto"}
+NETWORK_FUNCTIONS = {"hitokoto", "news", "weather"}
 
 LUNAR_MONTHS = (
     "",
@@ -234,6 +236,22 @@ def _hitokoto_impl(types=None, timeout=10) -> str:
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"[MSG] 一言获取失败：{type(exc).__name__}: {exc}")
         return "[error] 无法获取一言内容"
+
+
+def _news_impl(types=None, limit=5, timeout=12) -> str:
+    try:
+        return request_news(types=types, limit=limit, timeout=timeout)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[MSG] 热点新闻获取失败：{type(exc).__name__}: {exc}")
+        return "[error] 无法获取热点新闻"
+
+
+def _weather_impl(city="", timeout=12) -> str:
+    try:
+        return request_weather(city=city, timeout=timeout)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[MSG] 天气获取失败：{type(exc).__name__}: {exc}")
+        return "[error] 无法获取天气"
 
 
 def _cache_dir() -> Path:
@@ -600,6 +618,8 @@ def _make_env(
     now_base=None,
     download_images=True,
     hitokoto_value=None,
+    news_value=None,
+    weather_value=None,
 ) -> SandboxedEnvironment:
     env = SandboxedEnvironment(undefined=ChainableUndefined, autoescape=False, extensions=[_TextNewlines])
     env.globals.pop("lipsum", None)
@@ -626,6 +646,28 @@ def _make_env(
                 raise TypeError("hitokoto() 的 types 只能传一次")
             kwargs["types"] = args[0]
         return _hitokoto_impl(**kwargs)
+
+    def news_fn(*args, **kwargs):
+        if news_value is not None:
+            return str(news_value)
+        if args:
+            if len(args) > 1:
+                raise TypeError("news() 只接受一个位置参数 types")
+            if "types" in kwargs:
+                raise TypeError("news() 的 types 只能传一次")
+            kwargs["types"] = args[0]
+        return _news_impl(**kwargs)
+
+    def weather_fn(*args, **kwargs):
+        if weather_value is not None:
+            return str(weather_value)
+        if args:
+            if len(args) > 1:
+                raise TypeError("weather() 只接受一个位置参数 city")
+            if "city" in kwargs:
+                raise TypeError("weather() 的 city 只能传一次")
+            kwargs["city"] = args[0]
+        return _weather_impl(**kwargs)
 
     def text_fn(content="", strip=True):
         try:
@@ -670,6 +712,8 @@ def _make_env(
 
     env.globals["now"] = now_fn
     env.globals["hitokoto"] = hitokoto_fn
+    env.globals["news"] = news_fn
+    env.globals["weather"] = weather_fn
     env.globals["text"] = text_fn
     env.globals["image"] = image_fn
     env.globals["video"] = video_fn
@@ -707,6 +751,8 @@ def render_expression_text(
     context=None,
     now=None,
     hitokoto_value=None,
+    news_value=None,
+    weather_value=None,
 ) -> str:
     collector = MessageCollector(1)
     env = _make_env(
@@ -714,6 +760,8 @@ def render_expression_text(
         now_base=now,
         download_images=False,
         hitokoto_value=hitokoto_value,
+        news_value=news_value,
+        weather_value=weather_value,
     )
     ctx = dict(context or {})
     try:
@@ -768,6 +816,8 @@ def build_messages(
     max_messages=None,
     download_images=True,
     hitokoto_value=None,
+    news_value=None,
+    weather_value=None,
     diagnostics=None,
 ) -> list[TemplateMessage]:
     """渲染模板为消息列表。
@@ -787,6 +837,8 @@ def build_messages(
         now_base=now,
         download_images=download_images,
         hitokoto_value=hitokoto_value,
+        news_value=news_value,
+        weather_value=weather_value,
     )
     ctx = dict(context or {})
     try:

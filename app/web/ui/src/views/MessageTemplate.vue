@@ -100,6 +100,8 @@
                 <div class="tool-menu function-menu">
                   <button type="button" @click="openFunction('datetime')">日期时间</button>
                   <button type="button" @click="openFunction('hitokoto')">一言</button>
+                  <button type="button" @click="openFunction('news')">热点新闻</button>
+                  <button type="button" @click="openFunction('weather')">天气</button>
                   <button type="button" @click="openFunction('friend')">用户信息</button>
                 </div>
               </el-popover>
@@ -246,6 +248,37 @@
         </el-checkbox-group>
         <label>超时（秒）</label>
         <el-input-number v-model="hitokotoForm.timeout" :min="1" :max="30" />
+      </div>
+      <div v-else-if="functionDialog.kind === 'news'" class="dialog-form">
+        <label>平台（可多选）</label>
+        <el-select
+          v-model="newsForm.types"
+          multiple
+          filterable
+          clearable
+          collapse-tags
+          collapse-tags-tooltip
+          :max-collapse-tags="3"
+          placeholder="请选择热榜平台"
+          class="full"
+        >
+          <el-option
+            v-for="item in NEWS_TYPE_OPTIONS"
+            :key="item.value"
+            :label="`${item.label}（${item.value}）`"
+            :value="item.value"
+          />
+        </el-select>
+        <label>每平台条数</label>
+        <el-input-number v-model="newsForm.limit" :min="1" :max="10" />
+        <label>超时（秒）</label>
+        <el-input-number v-model="newsForm.timeout" :min="1" :max="30" />
+      </div>
+      <div v-else-if="functionDialog.kind === 'weather'" class="dialog-form">
+        <label>城市</label>
+        <el-input v-model="weatherForm.city" placeholder="例如：北京" />
+        <label>超时（秒）</label>
+        <el-input-number v-model="weatherForm.timeout" :min="1" :max="30" />
       </div>
       <div v-else-if="functionDialog.kind === 'friend'" class="dialog-form">
         <label>用户信息类型</label>
@@ -425,6 +458,8 @@ const stickerDialog = ref({ visible: false, index: -1, name: '' })
 const functionDialog = ref({ visible: false, kind: 'datetime', editing: null })
 const nowForm = ref({ kind: 'date', format: '', offset_days: 0, tz: '', lunar_style: 'chinese' })
 const hitokotoForm = ref({ types: [], timeout: 10 })
+const newsForm = ref({ types: ['sina-news'], limit: 5, timeout: 12 })
+const weatherForm = ref({ city: '', timeout: 12 })
 const friendForm = ref({ field: 'friend' })
 const filterDialog = ref({ visible: false, index: -1, conditions: [], mode: 'all' })
 const contextMenu = ref({ visible: false, x: 0, y: 0, index: -1 })
@@ -446,6 +481,61 @@ const HITOKOTO_TYPE_OPTIONS = [
   '其他',
 ]
 
+const NEWS_TYPE_OPTIONS = [
+  { value: 'bilibili', label: '哔哩哔哩' },
+  { value: 'acfun', label: 'A站' },
+  { value: 'weibo', label: '微博热搜' },
+  { value: 'zhihu', label: '知乎热榜' },
+  { value: 'zhihu-daily', label: '知乎日报' },
+  { value: 'douyin', label: '抖音' },
+  { value: 'xiaohongshu', label: '小红书' },
+  { value: 'kuaishou', label: '快手' },
+  { value: 'douban-movie', label: '豆瓣电影' },
+  { value: 'douban-group', label: '豆瓣小组' },
+  { value: 'tieba', label: '百度贴吧' },
+  { value: 'hupu', label: '虎扑' },
+  { value: 'ngabbs', label: 'NGA论坛' },
+  { value: 'v2ex', label: 'V2EX' },
+  { value: '52pojie', label: '吾爱破解' },
+  { value: 'coolapk', label: '酷安' },
+  { value: 'baidu', label: '百度热搜' },
+  { value: 'thepaper', label: '澎湃新闻' },
+  { value: 'toutiao', label: '今日头条' },
+  { value: 'qq-news', label: '腾讯新闻' },
+  { value: 'sina', label: '新浪热搜' },
+  { value: 'sina-news', label: '新浪新闻' },
+  { value: 'netease-news', label: '网易新闻' },
+  { value: 'huxiu', label: '虎嗅' },
+  { value: 'ifanr', label: '爱范儿' },
+  { value: 'sspai', label: '少数派' },
+  { value: 'ithome', label: 'IT之家' },
+  { value: 'ithome-xijiayi', label: 'IT之家喜加一' },
+  { value: 'juejin', label: '掘金' },
+  { value: 'jianshu', label: '简书' },
+  { value: 'guokr', label: '果壳' },
+  { value: '36kr', label: '36氪' },
+  { value: '51cto', label: '51CTO' },
+  { value: 'csdn', label: 'CSDN' },
+  { value: 'nodeseek', label: 'NodeSeek' },
+  { value: 'nodeseek-hot', label: 'NodeSeek 热门' },
+  { value: 'hellogithub', label: 'HelloGitHub' },
+  { value: 'lol', label: '英雄联盟' },
+  { value: 'genshin', label: '原神' },
+  { value: 'honkai', label: '崩坏3' },
+  { value: 'starrail', label: '星穹铁道' },
+  { value: 'netease-music', label: '网易云音乐热歌榜' },
+  { value: 'qq-music', label: 'QQ音乐热歌榜' },
+  { value: 'weread', label: '微信读书' },
+  { value: 'qidian-finish', label: '起点完本榜' },
+  { value: 'fanqie-finish', label: '番茄完结榜' },
+  { value: 'jjwxc-finish', label: '晋江完结榜' },
+  { value: 'weatheralarm', label: '天气预警' },
+  { value: 'earthquake', label: '地震速报' },
+  { value: 'history', label: '历史上的今天' },
+]
+const NEWS_TYPE_LABELS = Object.fromEntries(NEWS_TYPE_OPTIONS.map((item) => [item.value, item.label]))
+const NEWS_TYPE_CODES = new Set(NEWS_TYPE_OPTIONS.map((item) => item.value))
+
 let idSeq = 0
 let advancedTimer = null
 let previewVersion = 0
@@ -461,7 +551,7 @@ const previewMessages = computed(() =>
         if (part.type !== 'expr') return part
         const meta = expressionMeta(part.expr)
         const exprKey = `${messageIndex}:${partIndex}`
-        const needsNetwork = Boolean(part.network) || meta.meta?.type === 'hitokoto'
+        const needsNetwork = Boolean(part.network) || ['hitokoto', 'news', 'weather'].includes(meta.meta?.type)
         const cached = Object.prototype.hasOwnProperty.call(exprOutputCache.value, part.expr)
           ? exprOutputCache.value[part.expr]
           : null
@@ -557,7 +647,13 @@ const emojiMap = computed(() =>
 )
 const functionDialogTitle = computed(() => {
   const { kind, editing } = functionDialog.value
-  const name = { hitokoto: '一言', friend: '用户信息', datetime: '日期时间' }[kind]
+  const name = {
+    hitokoto: '一言',
+    news: '热点新闻',
+    weather: '天气',
+    friend: '用户信息',
+    datetime: '日期时间',
+  }[kind]
   return (editing ? '编辑' : '插入') + name
 })
 const friendOptions = computed(() => {
@@ -715,7 +811,7 @@ function networkExprsFromMessages(messages) {
     if (message.kind !== 'text' || !Array.isArray(message.parts)) continue
     for (const part of message.parts) {
       if (part.type !== 'expr') continue
-      const needsNetwork = Boolean(part.network) || expressionMeta(part.expr).meta?.type === 'hitokoto'
+      const needsNetwork = Boolean(part.network) || ['hitokoto', 'news', 'weather'].includes(expressionMeta(part.expr).meta?.type)
       if (needsNetwork) exprs.add(part.expr)
     }
   }
@@ -1165,6 +1261,67 @@ function hitokotoCallMeta(call) {
   return { label: '一言', meta: { type: 'hitokoto', types, timeout } }
 }
 
+function newsCallMeta(call) {
+  if (Object.keys(call.kwargs).some((key) => !['types', 'limit', 'timeout'].includes(key))) return null
+  if (call.args.length > 1) return null
+  if (call.args.length && Object.prototype.hasOwnProperty.call(call.kwargs, 'types')) return null
+  let rawTypes = ['sina-news']
+  if (call.args.length) {
+    rawTypes = call.args[0]
+  } else if (Object.prototype.hasOwnProperty.call(call.kwargs, 'types')) {
+    rawTypes = call.kwargs.types
+  }
+  if (typeof rawTypes === 'string') rawTypes = rawTypes.split(',')
+  if (!Array.isArray(rawTypes)) return null
+  const types = []
+  for (const raw of rawTypes) {
+    if (typeof raw !== 'string') return null
+    const code = raw.trim()
+    if (!code || !NEWS_TYPE_CODES.has(code) || types.includes(code)) continue
+    types.push(code)
+  }
+  if (!types.length) return null
+  let limit = 5
+  if (Object.prototype.hasOwnProperty.call(call.kwargs, 'limit')) {
+    limit = call.kwargs.limit
+  }
+  if (typeof limit !== 'number' || !Number.isFinite(limit) || !Number.isInteger(limit) || limit < 1 || limit > 10) {
+    return null
+  }
+  let timeout = 12
+  if (Object.prototype.hasOwnProperty.call(call.kwargs, 'timeout')) {
+    const value = call.kwargs.timeout
+    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return null
+    timeout = value
+  }
+  const firstLabel = NEWS_TYPE_LABELS[types[0]] || types[0]
+  const label = types.length === 1
+    ? `热点新闻·${firstLabel}`
+    : `热点新闻·${firstLabel}等${types.length}个平台`
+  return { label, meta: { type: 'news', types, limit, timeout } }
+}
+
+function weatherCallMeta(call) {
+  if (Object.keys(call.kwargs).some((key) => !['city', 'timeout'].includes(key))) return null
+  if (call.args.length > 1) return null
+  if (call.args.length && Object.prototype.hasOwnProperty.call(call.kwargs, 'city')) return null
+  let city = ''
+  if (call.args.length) {
+    city = call.args[0]
+  } else if (Object.prototype.hasOwnProperty.call(call.kwargs, 'city')) {
+    city = call.kwargs.city
+  }
+  if (typeof city !== 'string' || !city.trim()) return null
+  city = city.trim()
+  let timeout = 12
+  if (Object.prototype.hasOwnProperty.call(call.kwargs, 'timeout')) {
+    const value = call.kwargs.timeout
+    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return null
+    timeout = value
+  }
+  return { label: `天气·${city}`, meta: { type: 'weather', city, timeout } }
+}
+
 function nowCallMeta(call) {
   const allowed = new Set(['kind', 'type', 'format', 'offset_days', 'tz', 'lunar_style'])
   if (Object.keys(call.kwargs).some((key) => !allowed.has(key))) return null
@@ -1239,6 +1396,12 @@ function expressionMeta(value) {
   if (call?.name === 'hitokoto') {
     const info = hitokotoCallMeta(call)
     if (info) return info
+  } else if (call?.name === 'news') {
+    const info = newsCallMeta(call)
+    if (info) return info
+  } else if (call?.name === 'weather') {
+    const info = weatherCallMeta(call)
+    if (info) return info
   } else if (call?.name === 'now') {
     const info = nowCallMeta(call)
     if (info) return info
@@ -1250,6 +1413,10 @@ function openFunction(kind) {
   moreVisible.value = false
   if (kind === 'hitokoto') {
     hitokotoForm.value = { types: [], timeout: 10 }
+  } else if (kind === 'news') {
+    newsForm.value = { types: ['sina-news'], limit: 5, timeout: 12 }
+  } else if (kind === 'weather') {
+    weatherForm.value = { city: '', timeout: 12 }
   } else if (kind === 'friend') {
     friendForm.value = { field: 'friend' }
   } else {
@@ -1276,6 +1443,20 @@ function editFunction(payload) {
       timeout: meta.timeout || 10,
     }
     functionDialog.value = { visible: true, kind: 'hitokoto', editing: payload.element }
+    return
+  }
+  if (meta.type === 'news') {
+    newsForm.value = {
+      types: Array.isArray(meta.types) && meta.types.length ? [...meta.types] : ['sina-news'],
+      limit: meta.limit || 5,
+      timeout: meta.timeout || 12,
+    }
+    functionDialog.value = { visible: true, kind: 'news', editing: payload.element }
+    return
+  }
+  if (meta.type === 'weather') {
+    weatherForm.value = { city: meta.city || '', timeout: meta.timeout || 12 }
+    functionDialog.value = { visible: true, kind: 'weather', editing: payload.element }
     return
   }
   if (meta.type === 'friend') {
@@ -1311,6 +1492,34 @@ function applyFunction() {
       types: [...hitokotoForm.value.types],
       timeout: hitokotoForm.value.timeout || 10,
     }
+  } else if (functionDialog.value.kind === 'news') {
+    const types = [...new Set(
+      (Array.isArray(newsForm.value.types) ? newsForm.value.types : [])
+        .map((code) => String(code || '').trim())
+        .filter((code) => NEWS_TYPE_CODES.has(code)),
+    )]
+    if (!types.length) {
+      ElMessage({ type: 'warning', message: '请至少选择一个热榜平台' })
+      return
+    }
+    const limit = Math.max(1, Math.min(10, Math.trunc(Number(newsForm.value.limit) || 5)))
+    const timeout = newsForm.value.timeout || 12
+    expr = `news(types=${JSON.stringify(types)}, limit=${limit}, timeout=${timeout})`
+    const firstLabel = NEWS_TYPE_LABELS[types[0]] || types[0]
+    label = types.length === 1
+      ? `热点新闻·${firstLabel}`
+      : `热点新闻·${firstLabel}等${types.length}个平台`
+    meta = { type: 'news', types, limit, timeout }
+  } else if (functionDialog.value.kind === 'weather') {
+    const city = String(weatherForm.value.city || '').trim()
+    if (!city) {
+      ElMessage({ type: 'warning', message: '请填写城市名称' })
+      return
+    }
+    const timeout = weatherForm.value.timeout || 12
+    expr = `weather(city=${JSON.stringify(city)}, timeout=${timeout})`
+    label = `天气·${city}`
+    meta = { type: 'weather', city, timeout }
   } else if (functionDialog.value.kind === 'friend') {
     const field = friendForm.value.field
     expr = field

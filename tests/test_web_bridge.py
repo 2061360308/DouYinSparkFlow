@@ -219,6 +219,23 @@ class ServiceTests(unittest.TestCase):
             },
         })
 
+    def test_message_template_preview_injects_news_and_weather_placeholders(self):
+        with mock.patch(
+            "utils.news.requests.get",
+            side_effect=AssertionError("不应请求新闻"),
+        ), mock.patch(
+            "utils.weather.requests.get",
+            side_effect=AssertionError("不应请求天气"),
+        ):
+            result = self.service.message_template_preview({
+                "template": '{{ news(limit=2) }}\n{{ weather("北京") }}',
+            })
+        text = result["messages"][0]["text"]
+        self.assertIn("正在加载热点新闻", text)
+        self.assertIn("正在加载天气", text)
+        parts = result["messages"][0]["parts"]
+        self.assertTrue(all(part.get("network") for part in parts if part["type"] == "expr"))
+
     def test_message_template_test_send_validates_input(self):
         self._save_template_test_account()
         with self.assertRaisesRegex(AppError, "请选择账号"):

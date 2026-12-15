@@ -628,6 +628,8 @@ def _render_text_parts(
     context: dict,
     now,
     hitokoto_text=None,
+    news_text=None,
+    weather_text=None,
 ) -> list[dict]:
     parts: list[dict] = []
     for segment in block.get("segments") or []:
@@ -648,6 +650,8 @@ def _render_text_parts(
                 context=context,
                 now=now,
                 hitokoto_value=hitokoto_text,
+                news_value=news_text,
+                weather_value=weather_text,
             )
             part = {"type": "expr", "expr": expr, "text": output}
             if expression_requires_network(expr):
@@ -661,6 +665,8 @@ def _render_block(
     context: dict,
     now,
     hitokoto_text=None,
+    news_text=None,
+    weather_text=None,
     apply_conditions=False,
     diagnostics=None,
 ) -> list[dict]:
@@ -672,11 +678,13 @@ def _render_block(
         max_messages=1,
         download_images=False,
         hitokoto_value=hitokoto_text,
+        news_value=news_text,
+        weather_value=weather_text,
         diagnostics=diagnostics,
     )
     rendered = [_message_dict(message, block) for message in messages]
     if block.get("type") == "text" and rendered:
-        parts = _render_text_parts(block, context, now, hitokoto_text)
+        parts = _render_text_parts(block, context, now, hitokoto_text, news_text, weather_text)
         joined = "".join(str(part.get("text") or "") for part in parts)
         for item in rendered:
             if item.get("kind") == "text" and item.get("text") == joined:
@@ -690,6 +698,8 @@ def preview_template(
     context: dict | None = None,
     now=None,
     hitokoto_text=None,
+    news_text=None,
+    weather_text=None,
     apply_conditions=False,
 ) -> dict:
     ctx = dict(context or {})
@@ -705,6 +715,8 @@ def preview_template(
                 max_messages=20,
                 download_images=False,
                 hitokoto_value=hitokoto_text,
+                news_value=news_text,
+                weather_value=weather_text,
             )
             warning_message = f"模板包含高级语法：{parsed['error']}"
             return {
@@ -765,6 +777,8 @@ def preview_template(
                 ctx,
                 now,
                 hitokoto_text=hitokoto_text,
+                news_text=news_text,
+                weather_text=weather_text,
                 apply_conditions=apply_conditions,
                 diagnostics=render_diagnostics,
             )

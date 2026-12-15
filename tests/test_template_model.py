@@ -1,6 +1,7 @@
 import base64
 import unittest
 from datetime import datetime, timezone
+from unittest.mock import patch
 
 from core.template_model import (
     parse_template,
@@ -172,6 +173,25 @@ class TemplateModelTests(unittest.TestCase):
         result = preview_template(template="[API]", hitokoto_text="缓存一言")
         self.assertEqual(result["messages"][0]["text"], "缓存一言")
 
+    def test_preview_news_and_weather_text_avoid_network(self):
+        with patch(
+            "core.msg_builder.request_news",
+            side_effect=AssertionError("不应请求新闻"),
+        ), patch(
+            "core.msg_builder.request_weather",
+            side_effect=AssertionError("不应请求天气"),
+        ):
+            result = preview_template(
+                template='{{ news(limit=2) }}\n{{ weather("北京") }}',
+                news_text="1. 缓存新闻",
+                weather_text="北京：晴",
+            )
+        self.assertEqual(result["messages"][0]["text"], "1. 缓存新闻\n北京：晴")
+        expr_parts = [part for part in result["messages"][0]["parts"] if part["type"] == "expr"]
+        self.assertEqual([part["expr"] for part in expr_parts], ["news(limit=2)", 'weather("北京")'])
+        self.assertEqual([part["text"] for part in expr_parts], ["1. 缓存新闻", "北京：晴"])
+        self.assertTrue(all(part.get("network") for part in expr_parts))
+
     def test_account_condition_filters_preview(self):
         blocks = [
             {
@@ -225,6 +245,8 @@ class TemplateModelTests(unittest.TestCase):
 
         self.assertTrue(expression_requires_network("hitokoto()"))
         self.assertTrue(expression_requires_network('hitokoto(types=["a"]) | upper'))
+        self.assertTrue(expression_requires_network("news()"))
+        self.assertTrue(expression_requires_network('weather("北京")'))
         self.assertFalse(expression_requires_network("friend"))
         self.assertFalse(expression_requires_network('"hitokoto()"'))
 

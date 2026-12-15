@@ -83,6 +83,53 @@ class MessageFunctionTests(unittest.TestCase):
         self.assertEqual(len(messages), 1)
         self.assertEqual(messages[0].content, "前后")
 
+    def test_news_function_calls_request_with_arguments(self):
+        with patch(
+            "core.msg_builder.request_news",
+            return_value="1. 新闻一\n2. 新闻二",
+        ) as request:
+            messages = build_messages(
+                '{{ news(types=["sina-news", "ithome"], limit=2, timeout=5) }}',
+                now=NOW,
+            )
+        self.assertEqual(messages[0].content, "1. 新闻一\n2. 新闻二")
+        request.assert_called_once_with(
+            types=["sina-news", "ithome"],
+            limit=2,
+            timeout=5,
+        )
+
+    def test_news_function_supports_positional_types(self):
+        with patch("core.msg_builder.request_news", return_value="1. 新闻一") as request:
+            messages = build_messages('{{ news(["ithome", "weibo"]) }}', now=NOW)
+        self.assertEqual(messages[0].content, "1. 新闻一")
+        request.assert_called_once_with(types=["ithome", "weibo"], limit=5, timeout=12)
+
+    def test_news_function_defaults_to_first_platform(self):
+        with patch("core.msg_builder.request_news", return_value="1. 新闻一") as request:
+            messages = build_messages("{{ news() }}", now=NOW)
+        self.assertEqual(messages[0].content, "1. 新闻一")
+        request.assert_called_once_with(types=None, limit=5, timeout=12)
+
+    @patch("core.msg_builder.request_weather", side_effect=AssertionError("不应请求网络"))
+    def test_preview_weather_value_is_injected_without_network(self, _mock):
+        messages = build_messages("{{ weather('北京') }}", weather_value="北京：晴", now=NOW)
+        self.assertEqual(messages[0].content, "北京：晴")
+
+    @patch("core.msg_builder.request_news", side_effect=AssertionError("不应请求网络"))
+    def test_news_value_is_injected_without_network(self, _mock):
+        messages = build_messages("{{ news() }}", news_value="1. 缓存新闻", now=NOW)
+        self.assertEqual(messages[0].content, "1. 缓存新闻")
+
+    def test_weather_function_calls_request_with_arguments(self):
+        with patch(
+            "core.msg_builder.request_weather",
+            return_value="北京：晴，-2~7℃（现在 3℃）",
+        ) as request:
+            messages = build_messages('{{ weather(city="北京", timeout=5) }}', now=NOW)
+        self.assertEqual(messages[0].content, "北京：晴，-2~7℃（现在 3℃）")
+        request.assert_called_once_with(city="北京", timeout=5)
+
     def test_local_image_existing_is_added(self):
         with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as fh:
             fh.write(b"png")
@@ -261,6 +308,147 @@ class HitokotoRequestTests(unittest.TestCase):
     def test_types_string_is_split(self):
         _text, call = self._request("动画,文学")
         self.assertEqual(call.kwargs["params"], [("c", "a"), ("c", "d")])
+
+
+class NewsRequestTests(unittest.TestCase):
+    def _response(self, titles):
+        response = MagicMock()
+        response.json.return_value = {
+            "type": "sina-news",
+            "list": [{"index": index, "title": title} for index, title in enumerate(titles, 1)],
+        }
+        return response
+
+    def test_platform_catalog_has_all_50_platforms(self):
+        from utils.news import NEWS_PLATFORMS
+
+        self.assertEqual(len(NEWS_PLATFORMS), 50)
+        self.assertEqual(NEWS_PLATFORMS["sina-news"], "新浪新闻")
+        self.assertEqual(NEWS_PLATFORMS["history"], "历史上的今天")
+
+    def test_request_news_formats_limited_items(self):
+        from utils.news import NEWS_API, request_news
+
+        response = self._response([" 新闻一 ", "新闻\n二", "新闻三"])
+        with patch("utils.news.requests.get", return_value=response) as getter:
+            text = request_news(limit=2, timeout=5)
+        self.assertEqual(text, "1. 新闻一\n2. 新闻 二")
+        getter.assert_called_once()
+        args, kwargs = getter.call_args
+        self.assertEqual(args[0], NEWS_API)
+        self.assertEqual(kwargs["params"], {"type": "sina-news"})
+        self.assertEqual(kwargs["timeout"], 5.0)
+
+    def test_request_news_supports_string_and_list_types(self):
+        from utils.news import request_news
+
+        responses = [self._response(["IT一"]), self._response(["IT二"])]
+        with patch("utils.news.requests.get", side_effect=responses) as getter:
+            self.assertEqual(request_news(types="ithome"), "1. IT一")
+            self.assertEqual(request_news(types=["ithome"]), "1. IT二")
+        self.assertEqual(
+            [call.kwargs["params"] for call in getter.call_args_list],
+            [{"type": "ithome"}, {"type": "ithome"}],
+        )
+
+    def test_request_news_formats_multiple_platforms(self):
+        from utils.news import request_news
+
+        responses = [
+            self._response(["新浪一", "新浪二"]),
+            self._response(["IT一", "IT二"]),
+        ]
+        with patch("utils.news.requests.get", side_effect=responses) as getter:
+            text = request_news(types=["sina-news", "ithome"], limit=2, timeout=5)
+        self.assertEqual(
+            text,
+            "【新浪新闻】\n1. 新浪一\n2. 新浪二\n\n【IT之家】\n1. IT一\n2. IT二",
+        )
+        self.assertEqual(
+            [call.kwargs["params"] for call in getter.call_args_list],
+            [{"type": "sina-news"}, {"type": "ithome"}],
+        )
+
+    def test_request_news_continues_when_one_platform_fails(self):
+        from utils.news import request_news
+
+        with patch(
+            "utils.news.requests.get",
+            side_effect=[RuntimeError("network"), self._response(["IT一"])],
+        ):
+            text = request_news(types=["sina-news", "ithome"])
+        self.assertEqual(text, "【新浪新闻】\n[error] 获取失败\n\n【IT之家】\n1. IT一")
+
+    def test_request_news_returns_error_for_unknown_or_empty_types(self):
+        from utils.news import request_news
+
+        with patch("utils.news.requests.get", side_effect=AssertionError("不应请求网络")):
+            self.assertIn("不支持的平台", request_news(types=["unknown"]))
+            self.assertIn("未选择平台", request_news(types=[]))
+
+    def test_request_news_falls_back_on_network_error(self):
+        from utils.news import request_news
+
+        with patch("utils.news.requests.get", side_effect=RuntimeError("network")):
+            self.assertEqual(request_news(), "[error] 无法获取热点新闻")
+
+    def test_request_news_returns_error_when_list_is_empty(self):
+        from utils.news import request_news
+
+        with patch("utils.news.requests.get", return_value=self._response([])):
+            self.assertEqual(request_news(types="sina-news"), "[error] 无法获取热点新闻")
+
+
+class WeatherRequestTests(unittest.TestCase):
+    def _response(self, payload):
+        response = MagicMock()
+        response.json.return_value = payload
+        return response
+
+    def test_request_weather_geocodes_and_formats_forecast(self):
+        from utils.weather import FORECAST_API, GEO_API, request_weather
+
+        geo = self._response({
+            "results": [{"latitude": 39.9042, "longitude": 116.4074, "name": "北京"}],
+        })
+        forecast = self._response({
+            "current": {"temperature_2m": 3.4, "weather_code": 1},
+            "daily": {
+                "temperature_2m_max": [7.2],
+                "temperature_2m_min": [-2.3],
+                "weather_code": [0],
+            },
+        })
+        with patch("utils.weather.requests.get", side_effect=[geo, forecast]) as getter:
+            text = request_weather("北京", timeout=5)
+        self.assertEqual(text, "北京：晴间多云，-2~7℃（现在 3℃）")
+        self.assertEqual(getter.call_count, 2)
+        first_args, first_kwargs = getter.call_args_list[0]
+        self.assertEqual(first_args[0], GEO_API)
+        self.assertEqual(first_kwargs["params"]["name"], "北京")
+        self.assertEqual(first_kwargs["timeout"], 5.0)
+        second_args, second_kwargs = getter.call_args_list[1]
+        self.assertEqual(second_args[0], FORECAST_API)
+        self.assertEqual(second_kwargs["params"]["latitude"], 39.9042)
+        self.assertEqual(second_kwargs["params"]["longitude"], 116.4074)
+        self.assertEqual(second_kwargs["params"]["forecast_days"], 1)
+        self.assertEqual(second_kwargs["params"]["timezone"], "Asia/Shanghai")
+
+    def test_request_weather_requires_city_and_handles_missing_city(self):
+        from utils.weather import request_weather
+
+        self.assertIn("[error]", request_weather(""))
+        response = self._response({"results": []})
+        with patch("utils.weather.requests.get", return_value=response):
+            text = request_weather("不存在城市")
+        self.assertIn("[error]", text)
+        self.assertIn("未找到城市", text)
+
+    def test_request_weather_falls_back_on_network_error(self):
+        from utils.weather import request_weather
+
+        with patch("utils.weather.requests.get", side_effect=RuntimeError("network")):
+            self.assertEqual(request_weather("北京"), "[error] 无法获取天气")
 
 
 if __name__ == "__main__":
