@@ -7,10 +7,12 @@
    （从仓库根跑测试时仓库根就在 sys.path 上）。models.py 是纯数据层，
    不 import GUI，可以安全在无界面环境跑。
 """
+import re
+import tempfile
 import unittest
 from pathlib import Path
 
-from app.config import models
+from app.config import env_store, models
 
 
 def _roundtrip(gui_text: str) -> tuple:
@@ -95,6 +97,49 @@ class EnvKeysTests(unittest.TestCase):
             with self.subTest(key=k):
                 self.assertIsInstance(v, str, f"{k} 不是字符串")
 
+    def test_hitokoto_types_is_not_managed_config(self):
+        env_map = models.Config.from_env_map({}).to_env_map()
+        self.assertNotIn("HITOKOTO_TYPES", env_map)
+        self.assertNotIn("HITOKOTO_TYPES", models.BASE_ENV_KEYS)
+        self.assertFalse(hasattr(models.Config(), "hitokoto_types"))
+
+    def test_save_config_removes_obsolete_hitokoto_types(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / ".env"
+            path.write_text(
+                'HITOKOTO_TYPES=["文学","诗词"]\nMESSAGE_TEMPLATE=你好\n',
+                encoding="utf-8",
+            )
+            env_store.save_config(models.Config(), path)
+            self.assertNotIn("HITOKOTO_TYPES", env_store.read_keys(path))
+
+    def test_default_template_roundtrip_keeps_rendered_content(self):
+        from core.template_model import preview_template
+
+        cfg = models.Config()
+        disk = cfg.to_env_map()["MESSAGE_TEMPLATE"]
+        loaded = models.Config.from_env_map({"MESSAGE_TEMPLATE": disk})
+        example_path = Path(__file__).resolve().parent.parent / ".env.example"
+        example_match = re.search(
+            r"^MESSAGE_TEMPLATE=(.*)$",
+            example_path.read_text(encoding="utf-8"),
+            re.M,
+        )
+        self.assertIsNotNone(example_match)
+        expected = "[盖瑞]今日火花[加一]\n—— [右边] 每日一言 [左边] ——\n一言"
+        for label, template in (
+            ("default", cfg.message_template),
+            ("roundtrip", loaded.message_template),
+            ("env example", models.Config.from_env_map({
+                "MESSAGE_TEMPLATE": example_match.group(1).strip(),
+            }).message_template),
+        ):
+            with self.subTest(source=label):
+                result = preview_template(template=template, hitokoto_text="一言")
+                self.assertTrue(result["standard"], result.get("error"))
+                self.assertEqual(result["warnings"], [])
+                self.assertEqual(result["messages"][0]["text"], expected)
+
 
 class DefaultsAlignmentTests(unittest.TestCase):
     """三处默认值必须一致（2026-09-19 对齐过一轮，网页版已下线移除一处）。
@@ -119,7 +164,7 @@ class DefaultsAlignmentTests(unittest.TestCase):
         cls.ct = {
             k[len("DEFAULT_"):]: v
             for k, v in vars(models).items()
-            if k.startswith("DEFAULT_") and not k.startswith("DEFAULT_HITOKOTO")
+            if k.startswith("DEFAULT_")
         }
         # ② .env.example
         cls.env = dict(

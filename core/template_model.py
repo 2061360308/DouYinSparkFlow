@@ -9,7 +9,12 @@ from typing import Any
 
 from jinja2 import Environment, TemplateSyntaxError, nodes
 
-from core.msg_builder import TemplateMessage, build_messages
+from core.msg_builder import (
+    TemplateMessage,
+    build_messages,
+    expression_requires_network,
+    render_expression_text,
+)
 
 FIELD_LABELS = {
     "friend": "好友",
@@ -618,12 +623,46 @@ def _message_dict(
     return data
 
 
+def _render_text_parts(
+    block: dict,
+    context: dict,
+    now,
+    hitokoto_text=None,
+) -> list[dict]:
+    parts: list[dict] = []
+    for segment in block.get("segments") or []:
+        kind = str(segment.get("type") or "")
+        value = segment.get("value")
+        if kind == "text":
+            text = "" if value is None else str(value)
+            if text:
+                parts.append({"type": "text", "text": text})
+        elif kind == "expr":
+            expr = str(value or "").strip()
+            if expr.startswith("{{") and expr.endswith("}}"):
+                expr = expr[2:-2].strip()
+            if not expr:
+                continue
+            output = render_expression_text(
+                expr,
+                context=context,
+                now=now,
+                hitokoto_value=hitokoto_text,
+            )
+            part = {"type": "expr", "expr": expr, "text": output}
+            if expression_requires_network(expr):
+                part["network"] = True
+            parts.append(part)
+    return parts
+
+
 def _render_block(
     block: dict,
     context: dict,
     now,
     hitokoto_text=None,
     apply_conditions=False,
+    diagnostics=None,
 ) -> list[dict]:
     template = block_template(block, with_conditions=apply_conditions)
     messages = build_messages(
@@ -633,8 +672,16 @@ def _render_block(
         max_messages=1,
         download_images=False,
         hitokoto_value=hitokoto_text,
+        diagnostics=diagnostics,
     )
-    return [_message_dict(message, block) for message in messages]
+    rendered = [_message_dict(message, block) for message in messages]
+    if block.get("type") == "text" and rendered:
+        parts = _render_text_parts(block, context, now, hitokoto_text)
+        joined = "".join(str(part.get("text") or "") for part in parts)
+        for item in rendered:
+            if item.get("kind") == "text" and item.get("text") == joined:
+                item["parts"] = parts
+    return rendered
 
 
 def preview_template(
@@ -647,6 +694,7 @@ def preview_template(
 ) -> dict:
     ctx = dict(context or {})
     warnings: list[str] = []
+    warning_items: list[dict] = []
     if blocks is None:
         parsed = parse_template(template)
         if not parsed["ok"]:
@@ -658,10 +706,22 @@ def preview_template(
                 download_images=False,
                 hitokoto_value=hitokoto_text,
             )
+            warning_message = f"模板包含高级语法：{parsed['error']}"
             return {
                 "template": str(template or ""),
                 "messages": [_message_dict(item) for item in messages],
-                "warnings": [f"模板包含高级语法：{parsed['error']}"],
+                "warnings": [warning_message],
+                "warning_items": [
+                    {
+                        "id": "template",
+                        "title": "模板",
+                        "message": warning_message,
+                        "detail": str(parsed.get("error") or warning_message),
+                        "block_index": None,
+                        "block_id": "",
+                        "kind": "advanced",
+                    }
+                ],
                 "error": "",
                 "standard": False,
             }
@@ -669,10 +729,36 @@ def preview_template(
         source_template = str(template or "")
         standard = True
     else:
-        source_template = serialize_blocks(blocks)
+        serialized_lines = []
+        for block in blocks:
+            try:
+                serialized_lines.append(block_template(block, with_conditions=True))
+            except TemplateModelError:
+                continue
+        source_template = "\n".join(serialized_lines)
         standard = True
+
+    def add_block_warning(index: int, block: dict, summary: str, detail: str, kind: str) -> str:
+        block_id = block.get("id") or f"b{index + 1}"
+        warning_id = f"block-{index}"
+        title = f"第 {index + 1} 条消息"
+        message = f"{title}：{summary}" if kind == "render" else f"{title}{summary}"
+        warnings.append(message)
+        warning_items.append({
+            "id": warning_id,
+            "title": title,
+            "message": detail,
+            "detail": detail,
+            "block_index": index,
+            "block_id": block_id,
+            "kind": kind,
+        })
+        return warning_id
+
     messages: list[dict] = []
     for index, block in enumerate(blocks):
+        block_id = block.get("id") or f"b{index + 1}"
+        render_diagnostics: list[str] = []
         try:
             rendered = _render_block(
                 block,
@@ -680,21 +766,44 @@ def preview_template(
                 now,
                 hitokoto_text=hitokoto_text,
                 apply_conditions=apply_conditions,
+                diagnostics=render_diagnostics,
             )
         except TemplateModelError as exc:
-            warnings.append(f"第 {index + 1} 条消息：{exc}")
+            detail = str(exc) or "消息渲染失败"
+            warning_id = add_block_warning(index, block, detail, detail, "render")
+            messages.append({
+                "kind": "warning",
+                "warning_id": warning_id,
+                "warning_title": f"第 {index + 1} 条消息",
+                "warning_message": detail,
+                "block_index": index,
+                "block_id": block_id,
+            })
             continue
         if not rendered:
-            warnings.append(f"第 {index + 1} 条消息无法渲染")
+            if not apply_conditions:
+                detail = "；".join(dict.fromkeys(render_diagnostics)) or "消息渲染结果为空"
+                warning_id = add_block_warning(
+                    index, block, "无法渲染", detail, "empty"
+                )
+                messages.append({
+                    "kind": "warning",
+                    "warning_id": warning_id,
+                    "warning_title": f"第 {index + 1} 条消息",
+                    "warning_message": detail,
+                    "block_index": index,
+                    "block_id": block_id,
+                })
             continue
         for item in rendered:
             item["block_index"] = index
-            item["block_id"] = block.get("id") or f"b{index + 1}"
+            item["block_id"] = block_id
         messages.extend(rendered)
     return {
         "template": source_template,
         "messages": messages,
         "warnings": warnings,
+        "warning_items": warning_items,
         "error": "",
         "standard": standard,
     }

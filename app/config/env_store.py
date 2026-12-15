@@ -37,6 +37,7 @@ HEADER = """# DouYinSparkFlow 配置文件
 """
 
 _WRITE_LOCK = threading.RLock()
+OBSOLETE_ENV_KEYS = {"HITOKOTO_TYPES"}
 
 
 def _write_updates(target: Path, updates: dict, remove=()) -> int:
@@ -183,7 +184,7 @@ def save_config(config: Config, path=None) -> tuple:
 
     managed = config.to_env_map()
     # 保持不加引号，与 Docker env_file 的 JSON 读取方式一致。
-    _write_updates(target, managed)
+    _write_updates(target, managed, remove=OBSOLETE_ENV_KEYS)
 
     orphans = sorted(
         key

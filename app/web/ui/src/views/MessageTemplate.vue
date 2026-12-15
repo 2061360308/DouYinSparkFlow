@@ -1,36 +1,45 @@
 <template>
   <div class="message-template-page">
-    <div v-if="warnings.length" class="warning-bar">
-      <span v-for="warning in warnings" :key="warning">{{ warning }}</span>
-    </div>
-
     <div v-show="mode === 'standard'" class="standard-layout">
       <div class="standard-chat">
         <ChatPreview
           ref="chatPreview"
           :messages="previewMessages"
           :emoji-map="emojiMap"
+          sortable
           @message-contextmenu="openContextMenu"
+          @message-reorder="reorderMessages"
+          @expr-toggle="toggleExpr"
+          @warning-open="openWarningDialog"
         >
           <template #head>
             <ChatHeader
               :accounts="accountOptions"
               :account="selectedAccount"
               :mode="mode"
-              :refreshing="refreshingHitokoto"
+              :functions-expanded="allExprsExpanded"
+              :has-functions="hasExprParts"
               :syncing="standardBusy || loading"
+              :warning-count="warningItems.length"
               @account-change="onAccountChange"
               @mode-change="onModeChange"
-              @refresh="refreshHitokoto"
+              @toggle-functions="toggleAllExprs"
+              @open-warnings="openWarningDialog()"
+              @test-send="openTestSendDialog"
             />
           </template>
         </ChatPreview>
 
         <div class="composer">
+          <div v-if="editingIndex >= 0" class="editing-bar">
+            <span>正在编辑消息</span>
+            <button type="button" @click="cancelEdit">取消</button>
+          </div>
           <div class="composer-box">
             <RichInput
               ref="richInput"
               placeholder="发送消息"
+              :emoji-map="emojiMap"
               @change="draftEmpty = richInput?.isEmpty() ?? true"
               @send="sendText"
               @edit-function="editFunction"
@@ -99,7 +108,7 @@
                 type="button"
                 class="send-btn"
                 :disabled="draftEmpty"
-                title="发送"
+                :title="editingIndex >= 0 ? '保存' : '发送'"
                 @click="sendText"
               >
                 <ArrowUp :size="18" />
@@ -111,40 +120,52 @@
     </div>
 
     <div v-if="mode === 'advanced'" class="advanced-layout">
-      <div class="editor-pane">
-        <div class="pane-head">
-          <span>Jinja2 模板</span>
-          <span class="pane-hint">支持 text / image / video / sticker 与 {% if %}</span>
-        </div>
-        <textarea
-          v-model="advancedTemplate"
-          class="advanced-editor"
-          spellcheck="false"
-          placeholder="在这里直接编辑消息模板"
-          @input="onAdvancedInput"
+      <div class="advanced-head">
+        <ChatHeader
+          :accounts="accountOptions"
+          :account="selectedAccount"
+          :mode="mode"
+          :functions-expanded="allExprsExpanded"
+          :has-functions="hasExprParts"
+          :syncing="loading"
+          :warning-count="warningItems.length"
+          @account-change="onAccountChange"
+          @mode-change="onModeChange"
+          @toggle-functions="toggleAllExprs"
+          @open-warnings="openWarningDialog()"
+          @test-send="openTestSendDialog"
         />
       </div>
-      <div class="preview-pane">
-        <ChatPreview :messages="previewMessages" :emoji-map="emojiMap">
-          <template #head>
-            <ChatHeader
-              :accounts="accountOptions"
-              :account="selectedAccount"
-              :mode="mode"
-              :refreshing="refreshingHitokoto"
-              :syncing="loading"
-              @account-change="onAccountChange"
-              @mode-change="onModeChange"
-              @refresh="refreshHitokoto"
+      <el-splitter class="advanced-split" :layout="narrow ? 'vertical' : 'horizontal'">
+        <el-splitter-panel size="54%" min="28%">
+          <div class="editor-pane">
+            <TemplateCodeEditor
+              v-model="advancedTemplate"
+              placeholder="在这里直接编辑消息模板"
+              @input="onAdvancedInput"
             />
-          </template>
-        </ChatPreview>
-      </div>
+          </div>
+        </el-splitter-panel>
+        <el-splitter-panel min="28%">
+          <div class="preview-pane">
+            <ChatPreview
+              :messages="previewMessages"
+              :emoji-map="emojiMap"
+              @expr-toggle="toggleExpr"
+              @warning-open="openWarningDialog"
+            />
+          </div>
+        </el-splitter-panel>
+      </el-splitter>
     </div>
 
     <input ref="fileInput" type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden @change="onFileSelected" />
 
-    <el-dialog v-model="imageDialog.visible" title="添加在线图片" width="460px">
+    <el-dialog
+      v-model="imageDialog.visible"
+      :title="imageDialog.index >= 0 ? '编辑图片' : '添加在线图片'"
+      width="460px"
+    >
       <div class="dialog-form">
         <label>图片链接</label>
         <el-input v-model="imageDialog.url" placeholder="https://..." />
@@ -153,27 +174,67 @@
       </div>
       <template #footer>
         <button class="dialog-btn secondary" @click="imageDialog.visible = false">取消</button>
-        <button class="dialog-btn primary" @click="addOnlineImage">添加</button>
+        <button class="dialog-btn primary" @click="addOnlineImage">
+          {{ imageDialog.index >= 0 ? '保存' : '添加' }}
+        </button>
       </template>
     </el-dialog>
 
-    <el-dialog v-model="videoDialog.visible" title="添加视频分享" width="480px">
+    <el-dialog
+      v-model="videoDialog.visible"
+      :title="videoDialog.index >= 0 ? '编辑视频分享' : '添加视频分享'"
+      width="480px"
+    >
       <div class="dialog-form">
         <label>视频来源</label>
         <el-select v-model="videoDialog.source" class="full">
-          <el-option label="热门视频随机一条" value="hot" />
-          <el-option label="我的喜欢随机一条" value="liked" />
+          <el-option label="喜欢" value="liked" />
+          <el-option label="热门" value="hot" />
           <el-option label="指定视频链接" value="url" />
         </el-select>
         <template v-if="videoDialog.source === 'url'">
           <label>视频链接</label>
           <el-input v-model="videoDialog.url" placeholder="https://www.douyin.com/video/..." />
         </template>
-        <span v-else>发送时从{{ videoDialog.source === 'hot' ? '抖音热门视频' : '发送账号的喜欢列表' }}中随机选择一条。</span>
+        <template v-else>
+          <label>筛选关键词（可选）</label>
+          <el-select
+            v-model="videoDialog.tags"
+            multiple
+            filterable
+            allow-create
+            default-first-option
+            class="full"
+            placeholder="输入关键词后回车添加，留空表示不筛选"
+          >
+            <el-option v-for="word in videoDialog.tags" :key="word" :label="word" :value="word" />
+          </el-select>
+          <span class="video-dialog-hint">{{ videoSourceHint }}</span>
+        </template>
       </div>
       <template #footer>
         <button class="dialog-btn secondary" @click="videoDialog.visible = false">取消</button>
-        <button class="dialog-btn primary" @click="addVideo">添加</button>
+        <button class="dialog-btn primary" @click="addVideo">
+          {{ videoDialog.index >= 0 ? '保存' : '添加' }}
+        </button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="stickerDialog.visible" title="编辑表情" width="420px">
+      <div class="dialog-form">
+        <label>动态表情</label>
+        <el-select v-model="stickerDialog.name" filterable class="full" placeholder="选择表情">
+          <el-option
+            v-for="item in emojiCatalog.dynamic || []"
+            :key="item.name"
+            :label="item.name"
+            :value="item.name"
+          />
+        </el-select>
+      </div>
+      <template #footer>
+        <button class="dialog-btn secondary" @click="stickerDialog.visible = false">取消</button>
+        <button class="dialog-btn primary" @click="saveSticker">保存</button>
       </template>
     </el-dialog>
 
@@ -181,7 +242,7 @@
       <div v-if="functionDialog.kind === 'hitokoto'" class="dialog-form">
         <label>一言类型</label>
         <el-checkbox-group v-model="hitokotoForm.types">
-          <el-checkbox v-for="item in options.hitokoto_options || []" :key="item" :value="item">{{ item }}</el-checkbox>
+          <el-checkbox v-for="item in HITOKOTO_TYPE_OPTIONS" :key="item" :value="item">{{ item }}</el-checkbox>
         </el-checkbox-group>
         <label>超时（秒）</label>
         <el-input-number v-model="hitokotoForm.timeout" :min="1" :max="30" />
@@ -233,6 +294,59 @@
       </template>
     </el-dialog>
 
+    <el-dialog v-model="testSend.visible" title="测试发送" width="440px">
+      <div class="dialog-form">
+        <label>账号</label>
+        <el-select
+          v-model="testSend.account"
+          class="full"
+          placeholder="请选择账号"
+          @change="onTestSendAccountChange"
+        >
+          <el-option
+            v-for="item in accountOptions"
+            :key="item.value"
+            :label="item.label"
+            :value="item.value"
+          />
+        </el-select>
+        <label>好友</label>
+        <el-select
+          v-model="testSend.friend"
+          class="full"
+          filterable
+          allow-create
+          default-first-option
+          :disabled="!testSend.account"
+          :placeholder="testSendFriendPlaceholder"
+        >
+          <el-option
+            v-for="name in testSendFriendOptions"
+            :key="name"
+            :label="name"
+            :value="name"
+          />
+        </el-select>
+        <p class="test-send-hint">立即使用当前消息模板内容向所选好友发送一条测试消息，不会修改已配置的目标好友。</p>
+      </div>
+      <template #footer>
+        <button class="dialog-btn secondary" @click="testSend.visible = false">取消</button>
+        <button
+          class="dialog-btn primary"
+          :disabled="testSendSending || !testSend.account || !testSend.friend"
+          @click="confirmTestSend"
+        >
+          {{ testSendSending ? '发送中…' : '立即发送' }}
+        </button>
+      </template>
+    </el-dialog>
+
+    <MessageWarningDialog
+      v-model="warningDialog.visible"
+      :warnings="warningItems"
+      :selected-id="warningDialog.selectedId"
+    />
+
     <FilterDialog
       v-model="filterDialog.visible"
       :conditions="filterDialog.conditions"
@@ -248,6 +362,10 @@
       :style="{ left: contextMenu.x + 'px', top: contextMenu.y + 'px' }"
       @click.stop
     >
+      <button type="button" @click="editMessage">
+        <Pencil :size="18" />
+        <span>编辑</span>
+      </button>
       <button type="button" @click="openFilter">
         <Filter :size="18" />
         <span>筛选</span>
@@ -263,13 +381,15 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { ArrowUp, Filter, Folder, MoreHorizontal, Smile, Trash2, Video } from '@lucide/vue'
-import { py } from '../api'
+import { ArrowUp, Filter, Folder, MoreHorizontal, Pencil, Smile, Trash2, Video } from '@lucide/vue'
+import { on, py } from '../api'
 import ChatHeader from './message/ChatHeader.vue'
 import ChatPreview from './message/ChatPreview.vue'
 import EmojiPicker from './message/EmojiPicker.vue'
 import FilterDialog from './message/FilterDialog.vue'
+import MessageWarningDialog from './message/MessageWarningDialog.vue'
 import RichInput from './message/RichInput.vue'
+import TemplateCodeEditor from './message/TemplateCodeEditor.vue'
 
 const props = defineProps({
   config: { type: Object, required: true },
@@ -278,6 +398,7 @@ const props = defineProps({
 const emit = defineEmits(['change'])
 
 const mode = ref('standard')
+const narrow = ref(false)
 const blocks = ref([])
 const advancedTemplate = ref('')
 const previewResult = ref({ messages: [], warnings: [], error: '' })
@@ -285,7 +406,9 @@ const selectedAccount = ref('')
 const emojiCatalog = ref({ default: [], dynamic: [] })
 const loading = ref(false)
 const standardBusy = ref(false)
-const refreshingHitokoto = ref(false)
+const exprState = ref({})
+const exprOutputCache = ref({})
+const exprLoading = ref({})
 const draftEmpty = ref(true)
 const richInput = ref(null)
 const chatPreview = ref(null)
@@ -295,21 +418,140 @@ const fileMenuVisible = ref(false)
 const emojiVisible = ref(false)
 const moreVisible = ref(false)
 
-const imageDialog = ref({ visible: false, url: '', alt: '' })
-const videoDialog = ref({ visible: false, url: '', source: 'hot' })
+const editingIndex = ref(-1)
+const imageDialog = ref({ visible: false, index: -1, url: '', alt: '' })
+const videoDialog = ref({ visible: false, index: -1, url: '', source: 'hot', tags: [] })
+const stickerDialog = ref({ visible: false, index: -1, name: '' })
 const functionDialog = ref({ visible: false, kind: 'datetime', editing: null })
 const nowForm = ref({ kind: 'date', format: '', offset_days: 0, tz: '', lunar_style: 'chinese' })
 const hitokotoForm = ref({ types: [], timeout: 10 })
 const friendForm = ref({ field: 'friend' })
 const filterDialog = ref({ visible: false, index: -1, conditions: [], mode: 'all' })
 const contextMenu = ref({ visible: false, x: 0, y: 0, index: -1 })
+const warningDialog = ref({ visible: false, selectedId: '' })
+const testSend = ref({ visible: false, account: '', friend: '' })
+const testSendSending = ref(false)
+
+const HITOKOTO_TYPE_OPTIONS = [
+  '动画',
+  '漫画',
+  '游戏',
+  '文学',
+  '原创',
+  '来自网络',
+  '影视',
+  '诗词',
+  '哲学',
+  '抖机灵',
+  '其他',
+]
 
 let idSeq = 0
 let advancedTimer = null
 let previewVersion = 0
+let narrowMedia = null
+let unsubscribeTestSend = null
 
-const previewMessages = computed(() => previewResult.value.messages || [])
-const warnings = computed(() => previewResult.value.warnings || [])
+const previewMessages = computed(() =>
+  (previewResult.value.messages || []).map((message, messageIndex) => {
+    if (message.kind !== 'text' || !Array.isArray(message.parts)) return message
+    return {
+      ...message,
+      parts: message.parts.map((part, partIndex) => {
+        if (part.type !== 'expr') return part
+        const meta = expressionMeta(part.expr)
+        const exprKey = `${messageIndex}:${partIndex}`
+        const needsNetwork = Boolean(part.network) || meta.meta?.type === 'hitokoto'
+        const cached = Object.prototype.hasOwnProperty.call(exprOutputCache.value, part.expr)
+          ? exprOutputCache.value[part.expr]
+          : null
+        return {
+          ...part,
+          exprKey,
+          label: meta.label || part.expr || '',
+          needsNetwork,
+          expanded: Object.prototype.hasOwnProperty.call(exprState.value, exprKey)
+            ? Boolean(exprState.value[exprKey])
+            : true,
+          loading: Boolean(exprLoading.value[part.expr]),
+          text: cached ?? part.text ?? '',
+        }
+      }),
+    }
+  }),
+)
+const exprParts = computed(() => {
+  const parts = []
+  for (const message of previewMessages.value) {
+    for (const part of message.parts || []) {
+      if (part.type === 'expr') parts.push(part)
+    }
+  }
+  return parts
+})
+const hasExprParts = computed(() => exprParts.value.length > 0)
+const allExprsExpanded = computed(
+  () => exprParts.value.length > 0 && exprParts.value.every((part) => part.expanded),
+)
+const warningItems = computed(() => {
+  const items = previewResult.value.warning_items || []
+  if (items.length) return items
+  return (previewResult.value.warnings || []).map((message, index) => ({
+    id: `legacy-${index}`,
+    title: '提示',
+    message: String(message),
+    detail: String(message),
+    block_index: null,
+    block_id: '',
+    kind: 'info',
+  }))
+})
+
+function openWarningDialog(warningId = '') {
+  const items = warningItems.value
+  if (!items.length) return
+  const target = items.find((item) => item.id === warningId) || items[0]
+  warningDialog.value = { visible: true, selectedId: target.id }
+}
+
+function openTestSendDialog() {
+  testSend.value = { visible: true, account: selectedAccount.value || '', friend: '' }
+}
+
+function onTestSendAccountChange() {
+  testSend.value.friend = ''
+}
+
+async function currentTemplateSnapshot() {
+  if (mode.value === 'advanced') return advancedTemplate.value
+  const res = await py('message_template_serialize', { blocks: blocks.value })
+  return String(res?.template ?? props.config.message_template ?? '')
+}
+
+async function confirmTestSend() {
+  const uniqueId = String(testSend.value.account || '').trim()
+  const friend = String(testSend.value.friend || '').trim()
+  if (!uniqueId) {
+    ElMessage({ type: 'warning', message: '请选择账号' })
+    return
+  }
+  if (!friend) {
+    ElMessage({ type: 'warning', message: '请选择好友' })
+    return
+  }
+  if (testSendSending.value) return
+  testSendSending.value = true
+  try {
+    const template = await currentTemplateSnapshot()
+    await py('message_template_test_send', { unique_id: uniqueId, friend, template })
+    testSend.value.visible = false
+    ElMessage({ type: 'success', message: `已开始向「${friend}」测试发送` })
+  } catch (e) {
+    ElMessage({ type: 'error', message: String(e.message || e) })
+  } finally {
+    testSendSending.value = false
+  }
+}
 const emojiMap = computed(() =>
   Object.fromEntries((emojiCatalog.value.default || []).map((item) => [item.name, item])),
 )
@@ -337,6 +579,27 @@ const accountOptions = computed(() =>
     }))
     .filter((item) => item.value),
 )
+const testSendFriendOptions = computed(() => {
+  const accountId = String(testSend.value.account || '').trim()
+  const account = (props.config.accounts || []).find(
+    (item) => String(item.unique_id || '').trim() === accountId,
+  )
+  if (!account) return []
+  const names = []
+  const seen = new Set()
+  for (const item of [...(account.targets || []), ...(account.conversations || [])]) {
+    const name = String(item || '').trim()
+    if (!name || seen.has(name)) continue
+    seen.add(name)
+    names.push(name)
+  }
+  return names
+})
+const testSendFriendPlaceholder = computed(() => {
+  if (!testSend.value.account) return '请先选择账号'
+  if (testSendFriendOptions.value.length) return '选择账号下的好友'
+  return '该账号暂无好友列表，可输入好友名后回车'
+})
 
 function newId() {
   idSeq += 1
@@ -399,6 +662,8 @@ async function refreshStandardPreview(emitChange = true) {
     })
     if (version !== previewVersion) return
     previewResult.value = res
+    exprState.value = {}
+    loadNetworkExprs(res.messages)
     if (res.template !== undefined) props.config.message_template = res.template
     if (emitChange) emit('change')
   } catch (e) {
@@ -418,6 +683,8 @@ async function refreshAdvancedPreview() {
     })
     if (version !== previewVersion) return
     previewResult.value = res
+    exprState.value = {}
+    loadNetworkExprs(res.messages)
   } catch (e) {
     ElMessage({ type: 'error', message: `模板预览失败：${String(e.message || e)}` })
   }
@@ -433,17 +700,87 @@ async function refreshCurrentPreview() {
   else await refreshAdvancedPreview()
 }
 
-async function refreshHitokoto() {
-  if (refreshingHitokoto.value) return
-  refreshingHitokoto.value = true
+function findExprPart(exprKey) {
+  for (const message of previewMessages.value) {
+    for (const part of message.parts || []) {
+      if (part.type === 'expr' && part.exprKey === exprKey) return part
+    }
+  }
+  return null
+}
+
+function networkExprsFromMessages(messages) {
+  const exprs = new Set()
+  for (const message of messages || []) {
+    if (message.kind !== 'text' || !Array.isArray(message.parts)) continue
+    for (const part of message.parts) {
+      if (part.type !== 'expr') continue
+      const needsNetwork = Boolean(part.network) || expressionMeta(part.expr).meta?.type === 'hitokoto'
+      if (needsNetwork) exprs.add(part.expr)
+    }
+  }
+  return exprs
+}
+
+function loadNetworkExprs(messages) {
+  for (const expr of networkExprsFromMessages(messages)) {
+    loadExprOutput(expr)
+  }
+}
+
+async function loadExprOutput(expr) {
+  if (!expr) return
+  if (Object.prototype.hasOwnProperty.call(exprOutputCache.value, expr)) return
+  if (exprLoading.value[expr]) return
+  exprLoading.value = { ...exprLoading.value, [expr]: true }
   try {
-    await py('refresh_preview_hitokoto')
-    await refreshCurrentPreview()
-    ElMessage({ type: 'success', message: '一言已刷新' })
+    const res = await py('preview_function_value', {
+      expr,
+      context: buildContext(),
+    })
+    exprOutputCache.value = {
+      ...exprOutputCache.value,
+      [expr]: String(res?.text ?? ''),
+    }
   } catch (e) {
-    ElMessage({ type: 'error', message: `一言刷新失败：${String(e.message || e)}` })
+    exprOutputCache.value = {
+      ...exprOutputCache.value,
+      [expr]: '[error] 加载失败',
+    }
+    ElMessage({ type: 'error', message: `函数示例加载失败：${String(e.message || e)}` })
   } finally {
-    refreshingHitokoto.value = false
+    const next = { ...exprLoading.value }
+    delete next[expr]
+    exprLoading.value = next
+  }
+}
+
+function toggleExpr(exprKey) {
+  if (!exprKey) return
+  const part = findExprPart(exprKey)
+  const current = Object.prototype.hasOwnProperty.call(exprState.value, exprKey)
+    ? Boolean(exprState.value[exprKey])
+    : true
+  const next = !current
+  exprState.value = { ...exprState.value, [exprKey]: next }
+  if (next && part?.needsNetwork) {
+    loadExprOutput(part.expr)
+  }
+}
+
+function toggleAllExprs() {
+  const parts = exprParts.value
+  if (!parts.length) return
+  const target = !allExprsExpanded.value
+  const next = { ...exprState.value }
+  for (const part of parts) next[part.exprKey] = target
+  exprState.value = next
+  if (!target) return
+  const exprs = new Set(
+    parts.filter((part) => part.needsNetwork).map((part) => part.expr),
+  )
+  for (const expr of exprs) {
+    loadExprOutput(expr)
   }
 }
 
@@ -469,10 +806,35 @@ function insertTextEmoji(item) {
 function sendText() {
   const segments = richInput.value?.getSegments() || []
   if (!segments.length) return
+  if (editingIndex.value >= 0) {
+    const block = blocks.value[editingIndex.value]
+    if (!block) {
+      cancelEdit()
+      return
+    }
+    blocks.value.splice(editingIndex.value, 1, { ...block, segments })
+    cancelEdit()
+    refreshStandardPreview(true)
+    return
+  }
   addBlock({ type: 'text', segments })
   richInput.value?.clear()
   draftEmpty.value = true
   chatPreview.value?.scrollToBottom()
+}
+
+function cancelEdit() {
+  editingIndex.value = -1
+  richInput.value?.clear()
+  draftEmpty.value = true
+}
+
+function editableSegments(segments) {
+  return (segments || []).map((segment) => {
+    if (segment.type !== 'expr') return { ...segment }
+    const info = expressionMeta(segment.value)
+    return { ...segment, label: info.label, meta: info.meta }
+  })
 }
 
 function pickLocalImage() {
@@ -504,32 +866,107 @@ async function onFileSelected(event) {
 
 function openImageDialog() {
   fileMenuVisible.value = false
-  imageDialog.value = { visible: true, url: '', alt: '' }
+  imageDialog.value = { visible: true, index: -1, url: '', alt: '' }
 }
 
-function addOnlineImage() {
-  const url = imageDialog.value.url.trim()
+async function addOnlineImage() {
+  let url = imageDialog.value.url.trim()
   if (!url) {
     ElMessage({ type: 'warning', message: '请填写图片链接' })
+    return
+  }
+  if (url.toLowerCase().startsWith('data:')) {
+    const match = /^data:(image\/[^;,]+);base64,/i.exec(url)
+    const suffixMap = {
+      'image/png': 'png',
+      'image/jpeg': 'jpg',
+      'image/jpg': 'jpg',
+      'image/gif': 'gif',
+      'image/webp': 'webp',
+    }
+    const suffix = match ? suffixMap[match[1].toLowerCase()] : ''
+    if (!suffix) {
+      ElMessage({ type: 'warning', message: '图片 data URL 仅支持 base64 编码的 PNG/JPG/GIF/WebP 图片' })
+      return
+    }
+    try {
+      const saved = await py('save_message_media', { filename: `image.${suffix}`, content: url })
+      url = saved.path
+    } catch (e) {
+      ElMessage({ type: 'error', message: String(e.message || e) })
+      return
+    }
+  }
+  const index = imageDialog.value.index
+  if (index >= 0 && blocks.value[index]) {
+    blocks.value[index].path = url
+    blocks.value[index].alt = imageDialog.value.alt
+    imageDialog.value.visible = false
+    refreshStandardPreview(true)
     return
   }
   addBlock({ type: 'image', path: url, alt: imageDialog.value.alt })
   imageDialog.value.visible = false
 }
 
+const videoSourceHint = computed(() => {
+  const source = videoDialog.value.source === 'liked' ? '发送账号的喜欢列表' : '抖音热点榜'
+  const filter = (videoDialog.value.tags || []).length ? '仅保留标题包含任一关键词的视频。' : '未填写关键词时不筛选。'
+  return `发送时从${source}中随机选择一条，${filter}`
+})
+
+function cleanVideoTags(tags) {
+  const result = []
+  for (const raw of tags || []) {
+    const tag = String(raw || '').trim()
+    if (tag && !result.includes(tag)) result.push(tag)
+  }
+  return result
+}
+
 function openVideoDialog() {
-  videoDialog.value = { visible: true, url: '', source: 'hot' }
+  videoDialog.value = { visible: true, index: -1, url: '', source: 'hot', tags: [] }
 }
 
 function addVideo() {
   const { source } = videoDialog.value
   const url = source === 'url' ? videoDialog.value.url.trim() : ''
+  const tags = url ? [] : cleanVideoTags(videoDialog.value.tags)
   if (source === 'url' && !/^https?:\/\/(?:(?:www\.|m\.)?douyin\.com\/(?:share\/)?video\/\d+|v\.douyin\.com\/[\w-]+)\/?(?:[?#].*)?$/i.test(url)) {
     ElMessage.warning('请输入有效的抖音视频链接或短链接')
     return
   }
-  addBlock({ type: 'video', url, video_type: url ? '' : source, count: 1 })
+  const index = videoDialog.value.index
+  if (index >= 0 && blocks.value[index]) {
+    blocks.value[index].url = url
+    blocks.value[index].video_type = url ? '' : source
+    blocks.value[index].tags = tags
+    videoDialog.value.visible = false
+    refreshStandardPreview(true)
+    return
+  }
+  addBlock({ type: 'video', url, video_type: url ? '' : source, tags, count: 1 })
   videoDialog.value.visible = false
+}
+
+function saveSticker() {
+  const name = stickerDialog.value.name.trim()
+  if (!name) {
+    ElMessage({ type: 'warning', message: '请选择表情' })
+    return
+  }
+  const item = (emojiCatalog.value.dynamic || []).find((entry) => entry.name === name)
+  const patch = {
+    name,
+    accessible_name: name,
+  }
+  if (item?.category !== undefined) patch.category = item.category
+  const index = stickerDialog.value.index
+  if (index >= 0 && blocks.value[index]) {
+    Object.assign(blocks.value[index], patch)
+  }
+  stickerDialog.value.visible = false
+  if (index >= 0) refreshStandardPreview(true)
 }
 
 const friendFieldLabels = {
@@ -554,6 +991,261 @@ const nowKindLabels = {
   timestamp: '时间戳',
 }
 
+function tokenizeCallArgs(source) {
+  const tokens = []
+  let index = 0
+
+  function readString(quote) {
+    let value = ''
+    index += 1
+    while (index < source.length) {
+      const char = source[index]
+      if (char === quote) {
+        index += 1
+        tokens.push({ type: 'string', value })
+        return true
+      }
+      if (char === '\\') {
+        index += 1
+        if (index >= source.length) return false
+        const escape = source[index]
+        const simple = { n: '\n', r: '\r', t: '\t', b: '\b', f: '\f', v: '\v', '\\': '\\', '"': '"', "'": "'" }
+        if (escape in simple) {
+          value += simple[escape]
+          index += 1
+          continue
+        }
+        if (escape === 'u') {
+          const hex = source.slice(index + 1, index + 5)
+          if (!/^[0-9a-fA-F]{4}$/.test(hex)) return false
+          value += String.fromCharCode(parseInt(hex, 16))
+          index += 5
+          continue
+        }
+        return false
+      }
+      value += char
+      index += 1
+    }
+    return false
+  }
+
+  while (index < source.length) {
+    const char = source[index]
+    if (/\s/.test(char)) {
+      index += 1
+      continue
+    }
+    if ('(),[]='.includes(char)) {
+      tokens.push({ type: 'punct', value: char })
+      index += 1
+      continue
+    }
+    if (char === '"' || char === "'") {
+      if (!readString(char)) return null
+      continue
+    }
+    const rest = source.slice(index)
+    const number = /^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/.exec(rest)
+    if (number) {
+      tokens.push({ type: 'number', value: Number(number[0]) })
+      index += number[0].length
+      continue
+    }
+    const ident = /^[A-Za-z_][A-Za-z0-9_]*/.exec(rest)
+    if (ident) {
+      tokens.push({ type: 'ident', value: ident[0] })
+      index += ident[0].length
+      continue
+    }
+    return null
+  }
+  return tokens
+}
+
+function parseCallValue(tokens, state) {
+  const token = tokens[state.index]
+  if (!token) return { ok: false }
+  if (token.type === 'string' || token.type === 'number') {
+    state.index += 1
+    return { ok: true, value: token.value }
+  }
+  if (token.type === 'ident') {
+    state.index += 1
+    const lower = token.value.toLowerCase()
+    if (lower === 'true') return { ok: true, value: true }
+    if (lower === 'false') return { ok: true, value: false }
+    if (lower === 'none' || lower === 'null') return { ok: true, value: null }
+    return { ok: false }
+  }
+  if (token.type === 'punct' && token.value === '[') {
+    state.index += 1
+    const items = []
+    while (state.index < tokens.length) {
+      const next = tokens[state.index]
+      if (next.type === 'punct' && next.value === ']') {
+        state.index += 1
+        return { ok: true, value: items }
+      }
+      const item = parseCallValue(tokens, state)
+      if (!item.ok) return { ok: false }
+      items.push(item.value)
+      const separator = tokens[state.index]
+      if (separator?.type === 'punct' && separator.value === ',') {
+        state.index += 1
+        continue
+      }
+      if (separator?.type === 'punct' && separator.value === ']') {
+        state.index += 1
+        return { ok: true, value: items }
+      }
+      return { ok: false }
+    }
+    return { ok: false }
+  }
+  return { ok: false }
+}
+
+function parseCallExpression(expr) {
+  const match = /^([A-Za-z_][A-Za-z0-9_]*)\s*\(([\s\S]*)\)$/.exec(expr)
+  if (!match) return null
+  const tokens = tokenizeCallArgs(match[2])
+  if (!tokens) return null
+  const state = { index: 0 }
+  const args = []
+  const kwargs = {}
+  if (!tokens.length) return { name: match[1], args, kwargs }
+  while (state.index < tokens.length) {
+    const token = tokens[state.index]
+    const next = tokens[state.index + 1]
+    if (token.type === 'ident' && next?.type === 'punct' && next.value === '=') {
+      if (Object.prototype.hasOwnProperty.call(kwargs, token.value)) return null
+      state.index += 2
+      const parsed = parseCallValue(tokens, state)
+      if (!parsed.ok) return null
+      kwargs[token.value] = parsed.value
+    } else {
+      const parsed = parseCallValue(tokens, state)
+      if (!parsed.ok) return null
+      args.push(parsed.value)
+    }
+    if (state.index >= tokens.length) break
+    const separator = tokens[state.index]
+    if (separator.type !== 'punct' || separator.value !== ',') return null
+    state.index += 1
+  }
+  return { name: match[1], args, kwargs }
+}
+
+function hitokotoCallMeta(call) {
+  if (Object.keys(call.kwargs).some((key) => key !== 'types' && key !== 'timeout')) return null
+  if (call.args.length > 1) return null
+  if (call.args.length && Object.prototype.hasOwnProperty.call(call.kwargs, 'types')) return null
+  let types = call.args.length
+    ? call.args[0]
+    : Object.prototype.hasOwnProperty.call(call.kwargs, 'types')
+      ? call.kwargs.types
+      : []
+  if (types === null) {
+    types = []
+  } else if (typeof types === 'string') {
+    types = types.split(/[,，]/).map((item) => item.trim()).filter(Boolean)
+  } else if (Array.isArray(types)) {
+    if (!types.every((item) => typeof item === 'string')) return null
+    types = types.map((item) => item.trim()).filter(Boolean)
+  } else {
+    return null
+  }
+  let timeout = 10
+  if (Object.prototype.hasOwnProperty.call(call.kwargs, 'timeout')) {
+    const value = call.kwargs.timeout
+    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return null
+    timeout = value
+  }
+  return { label: '一言', meta: { type: 'hitokoto', types, timeout } }
+}
+
+function nowCallMeta(call) {
+  const allowed = new Set(['kind', 'type', 'format', 'offset_days', 'tz', 'lunar_style'])
+  if (Object.keys(call.kwargs).some((key) => !allowed.has(key))) return null
+  if (call.args.length > 1) return null
+  const hasKind = Object.prototype.hasOwnProperty.call(call.kwargs, 'kind')
+  const hasType = Object.prototype.hasOwnProperty.call(call.kwargs, 'type')
+  if (call.args.length && (hasKind || hasType)) return null
+  let kind = call.args.length ? call.args[0] : 'date'
+  if (hasKind) kind = call.kwargs.kind
+  if (hasType) {
+    if (hasKind && call.kwargs.kind !== call.kwargs.type) return null
+    kind = call.kwargs.type
+  }
+  if (typeof kind !== 'string') return null
+  const normalizedKind = kind.trim().toLowerCase()
+  if (!Object.prototype.hasOwnProperty.call(nowKindLabels, normalizedKind)) return null
+  let format = ''
+  if (Object.prototype.hasOwnProperty.call(call.kwargs, 'format')) {
+    const value = call.kwargs.format
+    if (value === null || value === false) format = ''
+    else if (typeof value === 'string') format = value
+    else return null
+  }
+  let offsetDays = 0
+  if (Object.prototype.hasOwnProperty.call(call.kwargs, 'offset_days')) {
+    const value = call.kwargs.offset_days
+    if (value === null || value === false) offsetDays = 0
+    else if (typeof value === 'number' && Number.isFinite(value)) offsetDays = Math.trunc(value)
+    else return null
+  }
+  let tz = ''
+  if (Object.prototype.hasOwnProperty.call(call.kwargs, 'tz')) {
+    const value = call.kwargs.tz
+    if (value === null || value === false) tz = ''
+    else if (typeof value === 'string') tz = value
+    else return null
+  }
+  let lunarStyle = 'chinese'
+  if (Object.prototype.hasOwnProperty.call(call.kwargs, 'lunar_style')) {
+    const value = call.kwargs.lunar_style
+    if (value === null || value === false) {
+      lunarStyle = 'chinese'
+    } else if (typeof value === 'string') {
+      const normalizedStyle = value.trim().toLowerCase()
+      if (!['chinese', 'numeric', 'both'].includes(normalizedStyle)) return null
+      lunarStyle = normalizedStyle
+    } else {
+      return null
+    }
+  }
+  return {
+    label: nowKindLabels[normalizedKind] || '日期时间',
+    meta: {
+      type: 'now',
+      params: {
+        kind: normalizedKind,
+        format,
+        offset_days: offsetDays,
+        tz,
+        lunar_style: lunarStyle,
+      },
+    },
+  }
+}
+
+function expressionMeta(value) {
+  const expr = String(value || '').trim()
+  if (friendFieldLabels[expr]) {
+    return { label: friendFieldLabels[expr], meta: { type: 'friend', field: expr } }
+  }
+  const call = parseCallExpression(expr)
+  if (call?.name === 'hitokoto') {
+    const info = hitokotoCallMeta(call)
+    if (info) return info
+  } else if (call?.name === 'now') {
+    const info = nowCallMeta(call)
+    if (info) return info
+  }
+  return { label: expr, meta: { type: 'raw' } }
+}
+
 function openFunction(kind) {
   moreVisible.value = false
   if (kind === 'hitokoto') {
@@ -574,6 +1266,10 @@ function openFunction(kind) {
 
 function editFunction(payload) {
   const meta = payload?.meta || {}
+  if (meta.type === 'raw') {
+    ElMessage.info('该表达式暂不支持普通模式编辑，请在高级模式中修改')
+    return
+  }
   if (meta.type === 'hitokoto') {
     hitokotoForm.value = {
       types: Array.isArray(meta.types) ? [...meta.types] : [],
@@ -657,6 +1353,7 @@ function onAdvancedInput() {
 async function onModeChange(nextMode) {
   if (nextMode === mode.value || standardBusy.value || loading.value) return
   clearTimeout(advancedTimer)
+  if (editingIndex.value >= 0) cancelEdit()
   if (nextMode === 'advanced') {
     mode.value = 'advanced'
     advancedTemplate.value = props.config.message_template || ''
@@ -685,8 +1382,8 @@ function openContextMenu(event, message) {
   if (mode.value !== 'standard') return
   contextMenu.value = {
     visible: true,
-    x: Math.min(event.clientX, window.innerWidth - 160),
-    y: Math.min(event.clientY, window.innerHeight - 100),
+    x: Math.max(8, Math.min(event.clientX, window.innerWidth - 210)),
+    y: Math.max(8, Math.min(event.clientY, window.innerHeight - 100)),
     index: Number.isInteger(message.block_index) ? message.block_index : -1,
   }
 }
@@ -695,11 +1392,67 @@ function closeContextMenu() {
   contextMenu.value.visible = false
 }
 
+function blockIndexForMessage(message) {
+  if (message?.block_id) {
+    const byId = blocks.value.findIndex((block) => block.id === message.block_id)
+    if (byId >= 0) return byId
+  }
+  return Number.isInteger(message?.block_index) ? message.block_index : -1
+}
+
+function reorderMessages(from, to) {
+  if (mode.value !== 'standard') return
+  const messages = previewMessages.value
+  const fromBlock = blockIndexForMessage(messages[from])
+  const toBlock = blockIndexForMessage(messages[to])
+  if (fromBlock < 0 || toBlock < 0 || fromBlock === toBlock) return
+  const editingBlock = editingIndex.value >= 0 ? blocks.value[editingIndex.value] : null
+  const [moved] = blocks.value.splice(fromBlock, 1)
+  blocks.value.splice(toBlock, 0, moved)
+  if (editingBlock) editingIndex.value = blocks.value.indexOf(editingBlock)
+  refreshStandardPreview(true)
+}
+
+function editMessage() {
+  const index = contextMenu.value.index
+  contextMenu.value.visible = false
+  if (index < 0 || index >= blocks.value.length) return
+  const block = blocks.value[index]
+  if (block.type !== 'text' && editingIndex.value >= 0) cancelEdit()
+  if (block.type === 'text') {
+    editingIndex.value = index
+    richInput.value?.setSegments(editableSegments(block.segments))
+    draftEmpty.value = richInput.value?.isEmpty() ?? true
+    richInput.value?.focus()
+    return
+  }
+  if (block.type === 'image') {
+    imageDialog.value = { visible: true, index, url: block.path || '', alt: block.alt || '' }
+    return
+  }
+  if (block.type === 'video') {
+    const source = block.video_type === 'liked' || block.video_type === '我的喜欢' ? 'liked' : 'hot'
+    videoDialog.value = {
+      visible: true,
+      index,
+      url: block.url || '',
+      source: block.url ? 'url' : source,
+      tags: cleanVideoTags(block.tags),
+    }
+    return
+  }
+  if (block.type === 'sticker') {
+    stickerDialog.value = { visible: true, index, name: block.name || '' }
+  }
+}
+
 function deleteMessage() {
   const index = contextMenu.value.index
   contextMenu.value.visible = false
   if (index < 0 || index >= blocks.value.length) return
+  if (index === editingIndex.value) cancelEdit()
   blocks.value.splice(index, 1)
+  if (editingIndex.value > index) editingIndex.value -= 1
   refreshStandardPreview(true)
 }
 
@@ -724,14 +1477,28 @@ function applyFilter(payload) {
   refreshStandardPreview(true)
 }
 
+function syncNarrow(event) {
+  narrow.value = event.matches
+}
+
 onMounted(async () => {
   window.addEventListener('click', closeContextMenu)
+  narrowMedia = window.matchMedia('(max-width: 900px)')
+  narrow.value = narrowMedia.matches
+  narrowMedia.addEventListener('change', syncNarrow)
+  unsubscribeTestSend = on('message_template_test_send', (data) => {
+    if (!data) return
+    if (data.ok) ElMessage({ type: 'success', message: data.message || '测试发送成功' })
+    else ElMessage({ type: 'error', message: data.message || '测试发送失败' })
+  })
   await loadEmoji()
   await initTemplate()
 })
 
 onUnmounted(() => {
   window.removeEventListener('click', closeContextMenu)
+  narrowMedia?.removeEventListener('change', syncNarrow)
+  unsubscribeTestSend?.()
   if (advancedTimer) clearTimeout(advancedTimer)
 })
 </script>
@@ -740,21 +1507,9 @@ onUnmounted(() => {
 .message-template-page {
   display: flex;
   flex-direction: column;
-  height: calc(100vh - 108px);
-  min-height: 520px;
+  height: 100%;
+  min-height: 0;
   gap: 12px;
-}
-
-.warning-bar {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 7px 10px;
-  border-radius: 6px;
-  background: #fff7ed;
-  color: #9a3412;
-  font-size: 12px;
-  line-height: 1.5;
 }
 
 .standard-layout,
@@ -776,8 +1531,36 @@ onUnmounted(() => {
 }
 
 .composer {
+  display: flex;
+  flex-direction: column;
   flex: 0 0 auto;
+  gap: 6px;
   padding: 0 2px 2px;
+}
+
+.editing-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 10px;
+  border-radius: 8px;
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-size: 12px;
+}
+
+.editing-bar button {
+  padding: 2px 6px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: #1d4ed8;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.editing-bar button:hover {
+  background: rgba(29, 78, 216, 0.1);
 }
 
 .composer-box {
@@ -865,7 +1648,36 @@ onUnmounted(() => {
 
 .advanced-layout {
   display: flex;
-  gap: 14px;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 12px;
+  background: var(--vg-bg);
+  box-shadow: var(--vg-shadow-card);
+}
+
+.advanced-head {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  min-height: 42px;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--vg-border-soft);
+  background: var(--vg-bg);
+}
+
+.advanced-split {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+}
+
+.advanced-split :deep(.el-splitter-panel) {
+  overflow: hidden;
+}
+
+.advanced-split :deep(.el-splitter-bar__dragger::before),
+.advanced-split :deep(.el-splitter-bar__dragger::after) {
+  background-color: var(--vg-border);
 }
 
 .editor-pane,
@@ -873,59 +1685,15 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   min-width: 0;
+  height: 100%;
   overflow: hidden;
-  border-radius: 10px;
   background: var(--vg-bg);
-  box-shadow: var(--vg-shadow-card);
-}
-
-.editor-pane {
-  flex: 1 1 54%;
-}
-
-.preview-pane {
-  flex: 1 1 46%;
-}
-
-.pane-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--vg-border-soft);
-  color: var(--vg-fg);
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.pane-hint {
-  color: var(--vg-fg-4);
-  font-size: 10.5px;
-  font-weight: 400;
-}
-
-.advanced-editor {
-  flex: 1;
-  min-height: 0;
-  width: 100%;
-  padding: 12px;
-  border: none;
-  outline: none;
-  resize: none;
-  background: var(--vg-bg);
-  color: var(--vg-fg-2);
-  font-family: var(--vg-mono);
-  font-size: 12.5px;
-  line-height: 1.7;
-}
-
-.advanced-editor::placeholder {
-  color: var(--vg-fg-4);
 }
 
 .preview-pane :deep(.chat-preview) {
   height: 100%;
+  border-radius: 0;
+  box-shadow: none;
 }
 
 .dialog-form {
@@ -942,6 +1710,13 @@ onUnmounted(() => {
 
 .dialog-form .full {
   width: 100%;
+}
+
+.video-dialog-hint,
+.test-send-hint {
+  color: #888;
+  font-size: 12px;
+  line-height: 1.5;
 }
 
 .dialog-btn {
@@ -961,6 +1736,11 @@ onUnmounted(() => {
   margin-left: 8px;
   background: #171717;
   color: #fff;
+}
+
+.dialog-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
 .message-menu {
@@ -1007,14 +1787,4 @@ onUnmounted(() => {
   box-shadow: 0 6px 24px rgba(0, 0, 0, 0.12);
 }
 
-@media (max-width: 900px) {
-  .advanced-layout {
-    flex-direction: column;
-  }
-
-  .editor-pane,
-  .preview-pane {
-    flex: 1 1 50%;
-  }
-}
 </style>

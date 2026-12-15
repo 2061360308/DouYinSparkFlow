@@ -16,6 +16,7 @@ Jinja2==3.1.6
 jiter==0.13.0
 lunardate==0.3.1
 openai==2.30.0
+Pillow==13.0.0
 playwright==1.58.0
 pycparser==3.0
 pydantic==2.12.5

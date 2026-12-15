@@ -14,9 +14,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import os
 import random
 import re
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,6 +28,8 @@ from urllib.parse import urlsplit
 
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
+from app import paths
+from core import video_pool
 from core.douyin_im import ImMonitor, SEL_SEND_BTN_READY, _first_visible, _safe_click
 
 if TYPE_CHECKING:
@@ -276,13 +281,105 @@ def _visible_controls(page, selector):
     return [control for control in controls.all() if control.is_visible()]
 
 
+WEBP_JPEG_CACHE_VERSION = b"webp-jpeg-v1"
+
+
+def _is_webp_file(path: Path) -> bool:
+    if path.suffix.lower() == ".webp":
+        return True
+    try:
+        with path.open("rb") as fh:
+            header = fh.read(12)
+    except OSError:
+        return False
+    return header[:4] == b"RIFF" and header[8:12] == b"WEBP"
+
+
+def _source_digest(path: Path) -> str:
+    digest = hashlib.sha256(WEBP_JPEG_CACHE_VERSION)
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _webp_jpeg_cache_dir() -> Path:
+    target = paths.APP_DIR / "media_cache" / "webp_jpeg"
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def _write_jpeg(source: str | Path, target: str | Path) -> None:
+    from PIL import Image, ImageOps
+
+    with Image.open(source) as image:
+        try:
+            image.seek(0)
+        except EOFError:
+            pass
+        frame = ImageOps.exif_transpose(image)
+        if frame.mode == "RGB":
+            rgb = frame
+        elif frame.mode in ("RGBA", "LA") or "transparency" in frame.info:
+            rgba = frame.convert("RGBA")
+            background = Image.new("RGB", rgba.size, (255, 255, 255))
+            background.paste(rgba, mask=rgba.getchannel("A"))
+            rgb = background
+        else:
+            rgb = frame.convert("RGB")
+        rgb.save(target, format="JPEG", quality=90, optimize=True)
+
+
+def webp_to_jpeg(image_path) -> Path:
+    """把 WebP 转成 JPEG 并缓存；同一内容再次发送时直接复用缓存。"""
+    source = Path(image_path).expanduser()
+    cache_dir = _webp_jpeg_cache_dir()
+    digest = _source_digest(source)
+    cached = cache_dir / f"{digest}.jpg"
+    try:
+        if cached.is_file() and cached.stat().st_size > 0:
+            logger.debug(f"[IMAGE] 复用 WebP 转换缓存：{source.name} -> {cached.name}")
+            return cached
+    except OSError:
+        pass
+    fd, temp_name = tempfile.mkstemp(prefix=".webp_jpeg_", suffix=".jpg", dir=cache_dir)
+    os.close(fd)
+    temp_path = Path(temp_name)
+    try:
+        _write_jpeg(source, temp_path)
+        if temp_path.stat().st_size <= 0:
+            raise ValueError("转换后的 JPEG 为空")
+        try:
+            os.replace(temp_path, cached)
+        except OSError:
+            if cached.is_file() and cached.stat().st_size > 0:
+                temp_path.unlink(missing_ok=True)
+                return cached
+            raise
+        logger.info(f"[IMAGE] WebP 已转为 JPEG 并缓存：{source.name} -> {cached.name}")
+        return cached
+    except Exception:
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def send_image(im: "DouyinIM", image_path, timeout: float = 20.0) -> dict:
-    """在当前已选中的会话发送一张图片。支持 PNG/JPG/JPEG/GIF/WebP。"""
+    """在当前已选中的会话发送一张图片。支持 PNG/JPG/JPEG/GIF/WebP，WebP 会先转 JPEG。"""
     path = Path(image_path).expanduser()
     if not path.is_file():
         return _make_result(False, False, reason=f"图片不存在：{path}")
     if path.suffix.lower() not in IMAGE_SUFFIXES:
         return _make_result(False, False, reason=f"不支持的图片后缀：{path.suffix}")
+    if _is_webp_file(path):
+        source_path = path
+        try:
+            path = webp_to_jpeg(path)
+        except Exception as exc:
+            logger.warning(f"[IMAGE] WebP 转 JPEG 失败：{source_path}（{type(exc).__name__}: {exc}）")
+            return _make_result(False, False, reason=f"WebP 转 JPEG 失败：{exc}")
     file_input = None
     for selector in IMAGE_INPUTS:
         try:
@@ -644,10 +741,31 @@ def _video_id(url: str) -> str:
     return match[1] if match else ""
 
 
-def _random_video(page, source: str, timeout: float) -> str:
+def _random_video(page, source: str, timeout: float, *, tags=None, categories=None) -> str:
     """仅从当前账号选定的来源取样，不回退到推荐视频。"""
-    label, url = VIDEO_SOURCES[source]
-    if source == "liked":
+    source_name = str(source or "").strip()
+    tag_list = video_pool.parse_keywords(tags)
+    if source_name not in VIDEO_SOURCES:
+        return video_pool.pick_video(
+            page,
+            source_name,
+            timeout=timeout,
+            tags=tag_list or None,
+            categories=categories,
+        )
+    if tag_list:
+        if source_name == "liked":
+            label = "我的喜欢"
+            items = video_pool.collect_likes(page, timeout=timeout, scrolls=5)
+        else:
+            label = "热门视频"
+            items = video_pool.collect_hot(page, timeout=timeout, scrolls=2)
+        matches = video_pool.filter_items(items, tag_list)
+        if not matches:
+            raise RuntimeError(f"{label}中没有匹配的视频")
+        return random.choice(matches)["url"]
+    label, url = VIDEO_SOURCES[source_name]
+    if source_name == "liked":
         # 个人主页上还会出现自己的作品和推荐，优先读取本页实际加载的喜欢列表。
         try:
             with page.expect_response(
@@ -691,10 +809,17 @@ def _random_video(page, source: str, timeout: float) -> str:
 
 
 def share_video_to_friend(
-    im: "DouyinIM", video_url: str, friend_name: str, timeout: float = 30.0, *, source: str = ""
+    im: "DouyinIM",
+    video_url: str,
+    friend_name: str,
+    timeout: float = 30.0,
+    *,
+    source: str = "",
+    tags=None,
 ) -> dict:
     """在登录账号的独立标签页中选取并分享一条视频。"""
-    if not (friend_name or "").strip() or not (video_url or source in VIDEO_SOURCES):
+    supported = source in VIDEO_SOURCES or video_pool.is_video_source(source)
+    if not (friend_name or "").strip() or not (video_url or supported):
         return _make_result(False, False, reason="缺少视频来源或好友昵称")
     if video_url and not VIDEO_LINK.fullmatch(video_url):
         return _make_result(False, False, reason="无效的抖音视频链接")
@@ -703,7 +828,7 @@ def share_video_to_friend(
     try:
         page = im.page.context.new_page()
         if not video_url:
-            video_url = _random_video(page, source, timeout)
+            video_url = _random_video(page, source, timeout, tags=tags)
         page.goto(video_url, wait_until="domcontentloaded", timeout=60000)
         requested_id = _video_id(video_url)
         if not requested_id and not _video_id(page.url):
@@ -722,7 +847,8 @@ def share_video_to_friend(
         logger.info(f"[VIDEO] 视频 {opened_id} 分享成功（{via}）")
         return _make_result(True, attempted, via=via)
     except Exception as exc:
-        logger.warning(f"[VIDEO] {source or '指定视频'} 分享失败：{exc}")
+        label = video_pool.source_label(source) if source else "指定视频"
+        logger.warning(f"[VIDEO] {label} 分享失败：{exc}")
         return _make_result(False, attempted, reason=str(exc))
     finally:
         if page is not None:

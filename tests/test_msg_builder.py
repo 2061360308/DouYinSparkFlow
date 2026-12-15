@@ -1,3 +1,4 @@
+import base64
 import os
 import tempfile
 import unittest
@@ -173,6 +174,93 @@ class ImageDownloadTests(unittest.TestCase):
             messages = build_messages('前{{ image(path="https://example.com/a.bin") }}后')
             self.assertEqual(len(messages), 1)
             self.assertEqual(messages[0].content, "前后")
+
+    def _data_url(self, data=b"\x89PNG-test", mime="image/png"):
+        return f"data:{mime};base64," + base64.b64encode(data).decode("ascii")
+
+    def test_data_url_image_preview_keeps_url_without_file(self):
+        data_url = self._data_url()
+        messages = build_messages(
+            f'{{{{ image(path="{data_url}") }}}}',
+            download_images=False,
+        )
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0].kind, "image")
+        self.assertEqual(messages[0].url, data_url)
+        self.assertEqual(messages[0].path, "")
+
+    def test_data_url_image_download_writes_cache(self):
+        data = b"\x89PNG-data-url-test"
+        data_url = self._data_url(data)
+        with patch("core.msg_builder._cache_dir", return_value=self.cache):
+            messages = build_messages(f'{{{{ image(path="{data_url}") }}}}')
+            self.assertEqual(len(messages), 1)
+            path = Path(messages[0].path)
+            self.assertEqual(path.parent, self.cache)
+            self.assertEqual(path.suffix, ".png")
+            self.assertEqual(path.read_bytes(), data)
+
+            again = build_messages(f'{{{{ image(path="{data_url}") }}}}')
+            self.assertEqual(again[0].path, str(path))
+
+    def test_data_url_image_invalid_base64_is_skipped_with_diagnostic(self):
+        diagnostics = []
+        messages = build_messages(
+            '{{ image(path="data:image/png;base64,not-valid***") }}',
+            download_images=False,
+            diagnostics=diagnostics,
+        )
+        self.assertEqual(messages, [])
+        self.assertIn("图片 data URL 的 base64 内容无效", diagnostics)
+
+    def test_data_url_image_unsupported_type_is_skipped(self):
+        diagnostics = []
+        messages = build_messages(
+            '{{ image(path="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=") }}',
+            download_images=False,
+            diagnostics=diagnostics,
+        )
+        self.assertEqual(messages, [])
+        self.assertIn("图片类型不支持：image/svg+xml", diagnostics)
+
+    def test_data_url_image_over_limit_is_skipped(self):
+        diagnostics = []
+        data_url = self._data_url(b"12345")
+        messages = build_messages(
+            f'{{{{ image(path="{data_url}", max_bytes=4) }}}}',
+            download_images=False,
+            diagnostics=diagnostics,
+        )
+        self.assertEqual(messages, [])
+        self.assertIn("图片超过大小上限（4 字节）", diagnostics)
+
+
+class HitokotoRequestTests(unittest.TestCase):
+    def _request(self, types=None):
+        from utils.hitokoto import request_hitokoto
+
+        response = MagicMock()
+        response.json.return_value = {
+            "hitokoto": "测试一言",
+            "from": "来源",
+            "from_who": "作者",
+        }
+        with patch("utils.hitokoto.requests.get", return_value=response) as getter:
+            text = request_hitokoto(types=types)
+        return text, getter.call_args
+
+    def test_default_types_do_not_filter(self):
+        text, call = self._request()
+        self.assertEqual(text, "测试一言 —— 来源 (作者)")
+        self.assertIsNone(call.kwargs["params"])
+
+    def test_types_list_maps_to_codes(self):
+        _text, call = self._request(["文学", "诗词"])
+        self.assertEqual(call.kwargs["params"], [("c", "d"), ("c", "i")])
+
+    def test_types_string_is_split(self):
+        _text, call = self._request("动画,文学")
+        self.assertEqual(call.kwargs["params"], [("c", "a"), ("c", "d")])
 
 
 if __name__ == "__main__":

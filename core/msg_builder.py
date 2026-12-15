@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import os
 import re
@@ -22,7 +23,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import requests
-from jinja2 import ChainableUndefined
+from jinja2 import ChainableUndefined, nodes
 from jinja2.ext import Extension
 from jinja2.sandbox import SandboxedEnvironment
 
@@ -57,6 +58,7 @@ DISALLOWED_FILTERS = {
 MAX_RANGE = 1000
 DEFAULT_MAX_MESSAGES = 5
 MAX_MESSAGES_UPPER = 20
+NETWORK_FUNCTIONS = {"hitokoto"}
 
 LUNAR_MONTHS = (
     "",
@@ -94,8 +96,14 @@ class MessageCollector:
     def __init__(self, max_messages: int) -> None:
         self.max_messages = max_messages
         self.messages: list[TemplateMessage] = []
+        self.diagnostics: list[str] = []
         self.nonce = secrets.token_hex(8)
         self._warned = False
+
+    def diagnostic(self, message: str) -> None:
+        text = str(message or "").strip()
+        if text:
+            self.diagnostics.append(text)
 
     def can_add(self) -> bool:
         if len(self.messages) < self.max_messages:
@@ -341,11 +349,26 @@ def _resolve_local_image(raw: str) -> Path | None:
     return None
 
 
+def _parse_data_image(raw: str) -> tuple[str, str, str]:
+    header, separator, payload = raw.partition(",")
+    if not separator:
+        raise ValueError("图片 data URL 缺少逗号分隔")
+    meta_parts = [part.strip().lower() for part in header[5:].split(";")]
+    mime = meta_parts[0] if meta_parts else ""
+    if "base64" not in meta_parts[1:]:
+        raise ValueError("图片 data URL 仅支持 base64 编码")
+    suffix = CONTENT_TYPE_EXT.get(mime)
+    if not suffix:
+        raise ValueError(f"图片类型不支持：{mime or '-'}")
+    return mime, suffix, "".join(payload.split())
+
+
 def _text_impl(collector: MessageCollector, content="", strip=True) -> str:
     text = "" if content is None else str(content)
     if strip:
         text = text.strip()
     if not text:
+        collector.diagnostic("文本内容为空")
         return ""
     return collector.add(TemplateMessage(kind="text", content=text))
 
@@ -363,7 +386,90 @@ def _image_impl(
     raw = "" if path is None else str(path).strip()
     if not raw:
         logger.warning("[MSG] image 缺少 path")
+        collector.diagnostic("图片路径为空")
         return ""
+    if raw.lower().startswith("data:"):
+        try:
+            _mime, suffix, encoded = _parse_data_image(raw)
+        except ValueError as exc:
+            logger.warning(f"[MSG] {exc}")
+            collector.diagnostic(str(exc))
+            return ""
+        try:
+            max_value = int(max_bytes if max_bytes is not None else os.getenv("IMAGE_MAX_BYTES", "10485760"))
+        except (TypeError, ValueError):
+            max_value = 10 * 1024 * 1024
+        max_value = max(1, max_value)
+        if len(encoded) > max_value * 4 // 3 + 4:
+            logger.warning(f"[MSG] 图片超过大小上限（{max_value} 字节）")
+            collector.diagnostic(f"图片超过大小上限（{max_value} 字节）")
+            return ""
+        try:
+            data = base64.b64decode(encoded, validate=True)
+        except Exception:
+            logger.warning("[MSG] 图片 data URL 的 base64 内容无效")
+            collector.diagnostic("图片 data URL 的 base64 内容无效")
+            return ""
+        if not data:
+            logger.warning("[MSG] 图片内容为空")
+            collector.diagnostic("图片内容为空")
+            return ""
+        if len(data) > max_value:
+            logger.warning(f"[MSG] 图片超过大小上限（{max_value} 字节）")
+            collector.diagnostic(f"图片超过大小上限（{max_value} 字节）")
+            return ""
+        if not download:
+            return collector.add(
+                TemplateMessage(
+                    kind="image",
+                    url=raw,
+                    meta={"alt": str(alt or ""), "source": "内联图片"},
+                )
+            )
+        key = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+        cached = _cached_image(key)
+        if cached is not None:
+            return collector.add(
+                TemplateMessage(
+                    kind="image",
+                    path=str(cached),
+                    meta={"alt": str(alt or ""), "source": "内联图片"},
+                )
+            )
+        try:
+            cache_dir = _cache_dir()
+        except OSError as exc:
+            logger.warning(f"[MSG] 图片缓存目录不可用：{exc}")
+            collector.diagnostic(f"图片缓存目录不可用：{exc}")
+            return ""
+        tmp_path = None
+        try:
+            fd, tmp_name = tempfile.mkstemp(prefix=".img_", dir=cache_dir)
+            tmp_path = tmp_name
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            final = cache_dir / f"{key}{suffix}"
+            os.replace(tmp_name, final)
+            tmp_path = None
+            return collector.add(
+                TemplateMessage(
+                    kind="image",
+                    path=str(final),
+                    meta={"alt": str(alt or ""), "source": "内联图片"},
+                )
+            )
+        except OSError as exc:
+            logger.warning(f"[MSG] 图片缓存写入失败：{exc}")
+            collector.diagnostic(f"图片缓存写入失败：{exc}")
+            return ""
+        finally:
+            if tmp_path:
+                try:
+                    Path(tmp_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
     parsed = urlparse(raw)
     if parsed.scheme.lower() in ("http", "https"):
         if not download:
@@ -376,6 +482,7 @@ def _image_impl(
             )
         local = _download_image(raw, timeout=timeout, max_bytes=max_bytes)
         if local is None:
+            collector.diagnostic(f"图片下载失败：{raw}")
             return ""
         return collector.add(
             TemplateMessage(kind="image", path=str(local), meta={"alt": str(alt or ""), "source": raw})
@@ -383,9 +490,11 @@ def _image_impl(
     local = _resolve_local_image(raw)
     if local is None:
         logger.warning(f"[MSG] 图片不存在：{raw}")
+        collector.diagnostic(f"图片不存在：{raw}")
         return ""
     if local.suffix.lower() not in IMAGE_SUFFIXES:
         logger.warning(f"[MSG] 图片后缀不支持：{local.suffix}")
+        collector.diagnostic(f"图片后缀不支持：{local.suffix}")
         return ""
     return collector.add(
         TemplateMessage(kind="image", path=str(local), meta={"alt": str(alt or ""), "source": raw})
@@ -405,6 +514,7 @@ def _video_impl(collector: MessageCollector, url="", type="", tags=None, count=1
         tag_list = []
     if not video_url and not video_type and not tag_list:
         logger.warning("[MSG] video 至少需要 url 或 type/tags")
+        collector.diagnostic("video 至少需要 url 或 type/tags")
         return ""
     try:
         count_value = max(1, min(10, int(count or 1)))
@@ -433,6 +543,7 @@ def _sticker_impl(
     sticker_name = "" if name is None else str(name).strip()
     if not sticker_name:
         logger.warning("[MSG] sticker 缺少 name")
+        collector.diagnostic("sticker 缺少 name")
         return ""
     try:
         fallback = None if fallback_index is None else int(fallback_index)
@@ -521,6 +632,7 @@ def _make_env(
             return _text_impl(collector, content, strip)
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[MSG] text() 失败：{type(exc).__name__}: {exc}")
+            collector.diagnostic(f"文本渲染失败：{exc}")
             return ""
 
     def image_fn(path="", alt="", timeout=None, max_bytes=None):
@@ -530,6 +642,7 @@ def _make_env(
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[MSG] image() 失败：{type(exc).__name__}: {exc}")
+            collector.diagnostic(f"图片处理失败：{exc}")
             return ""
 
     def video_fn(url="", type="", tags=None, count=1):
@@ -537,6 +650,7 @@ def _make_env(
             return _video_impl(collector, url, type, tags, count)
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[MSG] video() 失败：{type(exc).__name__}: {exc}")
+            collector.diagnostic(f"视频处理失败：{exc}")
             return ""
 
     def sticker_fn(
@@ -551,6 +665,7 @@ def _make_env(
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[MSG] sticker() 失败：{type(exc).__name__}: {exc}")
+            collector.diagnostic(f"贴纸处理失败：{exc}")
             return ""
 
     env.globals["now"] = now_fn
@@ -587,6 +702,41 @@ def _split_rendered(rendered: str, collector: MessageCollector) -> list[Template
     return ordered
 
 
+def render_expression_text(
+    expr,
+    context=None,
+    now=None,
+    hitokoto_value=None,
+) -> str:
+    collector = MessageCollector(1)
+    env = _make_env(
+        collector,
+        now_base=now,
+        download_images=False,
+        hitokoto_value=hitokoto_value,
+    )
+    ctx = dict(context or {})
+    try:
+        rendered = env.from_string("{{ (" + str(expr) + ") }}").render(**ctx)
+    except Exception:
+        return ""
+    marker_re = re.compile(r"\x00MSG:\d+:" + re.escape(collector.nonce) + r"\x00")
+    return marker_re.sub("", rendered)
+
+
+def expression_requires_network(expr) -> bool:
+    collector = MessageCollector(1)
+    env = _make_env(collector)
+    try:
+        ast = env.parse("{{ (" + str(expr) + ") }}")
+    except Exception:
+        return False
+    for call in ast.find_all(nodes.Call):
+        if isinstance(call.node, nodes.Name) and call.node.name in NETWORK_FUNCTIONS:
+            return True
+    return False
+
+
 def _max_messages(max_messages=None) -> int:
     if max_messages is None:
         try:
@@ -618,6 +768,7 @@ def build_messages(
     max_messages=None,
     download_images=True,
     hitokoto_value=None,
+    diagnostics=None,
 ) -> list[TemplateMessage]:
     """渲染模板为消息列表。
 
@@ -642,11 +793,15 @@ def build_messages(
         rendered = env.from_string(source).render(**ctx)
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"[MSG] 模板解析失败，回退纯文本：{type(exc).__name__}: {exc}")
+        if diagnostics is not None:
+            diagnostics.append(f"模板解析失败：{type(exc).__name__}: {exc}")
         return _fallback_messages(original, limit, hitokoto_value=hitokoto_value)
     messages = _split_rendered(rendered, collector)
     if len(messages) > limit:
         logger.warning(f"[MSG] 消息数超过上限 {limit}，已截取前 {limit} 条")
         messages = messages[:limit]
+    if diagnostics is not None:
+        diagnostics.extend(collector.diagnostics)
     return messages
 
 

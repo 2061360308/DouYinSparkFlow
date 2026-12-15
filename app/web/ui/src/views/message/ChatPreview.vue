@@ -1,6 +1,6 @@
 <template>
   <div class="chat-preview">
-    <div class="chat-head">
+    <div v-if="$slots.head" class="chat-head">
       <slot name="head" />
     </div>
     <div ref="scroller" class="chat-messages">
@@ -10,7 +10,17 @@
           :key="message.key || message.block_id || index"
           :message="message"
           :emoji-map="emojiMap"
-          @contextmenu.prevent="$emit('message-contextmenu', $event, message, index)"
+          :draggable="sortable ? 'true' : undefined"
+          :title="sortable ? '拖动调整顺序，右击编辑、筛选或删除' : undefined"
+          :class="{ 'is-dragging': dragIndex === index, 'is-drag-over': dragOverIndex === index && dragIndex !== index }"
+          @dragstart="onDragStart($event, index)"
+          @dragover="onDragOver($event, index)"
+          @dragleave="onDragLeave(index)"
+          @drop="onDrop($event, index)"
+          @dragend="resetDrag"
+          @contextmenu.prevent="emit('message-contextmenu', $event, message, index)"
+          @expr-toggle="emit('expr-toggle', $event)"
+          @warning-open="emit('warning-open', $event)"
         />
       </div>
       <div v-if="!messages.length" class="empty-chat">还没有消息</div>
@@ -25,9 +35,12 @@ import MessageBubble from './MessageBubble.vue'
 const props = defineProps({
   messages: { type: Array, default: () => [] },
   emojiMap: { type: Object, default: () => ({}) },
+  sortable: { type: Boolean, default: false },
 })
-defineEmits(['message-contextmenu'])
+const emit = defineEmits(['message-contextmenu', 'message-reorder', 'expr-toggle', 'warning-open'])
 const scroller = ref(null)
+const dragIndex = ref(-1)
+const dragOverIndex = ref(-1)
 
 function scrollToBottom() {
   nextTick(() => {
@@ -35,7 +48,45 @@ function scrollToBottom() {
   })
 }
 
+function onDragStart(event, index) {
+  if (!props.sortable) return
+  dragIndex.value = index
+  dragOverIndex.value = index
+  if (!event.dataTransfer) return
+  event.dataTransfer.effectAllowed = 'move'
+  try {
+    event.dataTransfer.setData('text/plain', String(index))
+  } catch (e) {
+    // 部分环境不允许写入拖拽数据，排序仍依赖内部状态。
+  }
+}
+
+function onDragOver(event, index) {
+  if (!props.sortable || dragIndex.value < 0) return
+  event.preventDefault()
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+  if (dragOverIndex.value !== index) dragOverIndex.value = index
+}
+
+function onDragLeave(index) {
+  if (dragOverIndex.value === index) dragOverIndex.value = dragIndex.value
+}
+
+function resetDrag() {
+  dragIndex.value = -1
+  dragOverIndex.value = -1
+}
+
+function onDrop(event, index) {
+  if (!props.sortable || dragIndex.value < 0) return
+  event.preventDefault()
+  const from = dragIndex.value
+  resetDrag()
+  if (from !== index) emit('message-reorder', from, index)
+}
+
 watch(() => props.messages.length, scrollToBottom)
+watch(() => props.messages, resetDrag)
 
 defineExpose({ scrollToBottom })
 </script>
@@ -79,6 +130,24 @@ defineExpose({ scrollToBottom })
   display: flex;
   flex-direction: column;
   margin-top: auto;
+}
+
+.message-list :deep(.message-row[draggable='true']) {
+  cursor: grab;
+}
+
+.message-list :deep(.message-row[draggable='true']:active) {
+  cursor: grabbing;
+}
+
+.message-list :deep(.message-row.is-dragging) {
+  opacity: 0.4;
+}
+
+.message-list :deep(.message-row.is-drag-over) {
+  border-radius: 8px;
+  background: rgba(59, 130, 246, 0.08);
+  box-shadow: inset 0 0 0 1px rgba(59, 130, 246, 0.35);
 }
 
 .empty-chat {

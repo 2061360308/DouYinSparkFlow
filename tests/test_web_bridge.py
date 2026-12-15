@@ -11,6 +11,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # 默认关闭真实系统任务注册（不同发现方式下 tests/__init__.py 未必生效）
 os.environ.setdefault("SCHEDULER_BACKEND", "noop")
@@ -99,6 +100,8 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(data["config"]["accounts"], [])
         self.assertEqual(data["env_path"], str(self.env_file))
         self.assertIn("tz_options", data["options"])
+        self.assertNotIn("hitokoto_types", data["config"])
+        self.assertNotIn("hitokoto_options", data["options"])
 
     def test_save_then_load_roundtrip(self):
         payload = {
@@ -107,7 +110,6 @@ class ServiceTests(unittest.TestCase):
                 "run_time": "10:20:30",
                 "tz": "Asia/Tokyo",
                 "message_template": "第一行\n第二行",
-                "hitokoto_types": ["文学", "诗词"],
                 "browser_action_timeout": 30,
                 "im_scan_timeout": 300,
                 "im_ready_timeout": 50,
@@ -152,7 +154,6 @@ class ServiceTests(unittest.TestCase):
                     "run_time": "09:00:00",
                     "tz": "Asia/Shanghai",
                     "message_template": "x",
-                    "hitokoto_types": ["文学"],
                     "accounts": [
                         {"username": "a", "unique_id": "AAA", "cookies": "[1]", "targets": []}
                     ],
@@ -171,7 +172,6 @@ class ServiceTests(unittest.TestCase):
                 "run_time": "09:00:00",
                 "tz": "Asia/Shanghai",
                 "message_template": "x",
-                "hitokoto_types": ["文学"],
                 "accounts": [
                     {"username": "a", "unique_id": "AAA", "cookies": "[1]", "targets": ["t"]}
                 ],
@@ -184,7 +184,6 @@ class ServiceTests(unittest.TestCase):
                 "run_time": "09:00:00",
                 "tz": "Asia/Shanghai",
                 "message_template": "x",
-                "hitokoto_types": ["文学"],
                 "accounts": [
                     {"username": "a", "unique_id": "BBB", "cookies": "[1]", "targets": ["t"]}
                 ],
@@ -206,6 +205,104 @@ class ServiceTests(unittest.TestCase):
             result = self.service.open_external_url({"url": "https://example.com"})
         self.assertTrue(result["ok"])
         open_url.assert_called_once_with("https://example.com")
+
+    def _save_template_test_account(self, cookies='[{"name":"sessionid","value":"x","sameSite":"Lax"}]'):
+        self.service.save_config({
+            "config": {
+                "accounts": [{
+                    "username": "盖瑞",
+                    "unique_id": "abc_123",
+                    "cookies": cookies,
+                    "targets": ["旧好友"],
+                    "fingerprint": "fp1",
+                }],
+            },
+        })
+
+    def test_message_template_test_send_validates_input(self):
+        self._save_template_test_account()
+        with self.assertRaisesRegex(AppError, "请选择账号"):
+            self.service.message_template_test_send({"friend": "托尼", "template": "x"})
+        with self.assertRaisesRegex(AppError, "请选择好友"):
+            self.service.message_template_test_send({"unique_id": "abc_123", "template": "x"})
+        with self.assertRaisesRegex(AppError, "消息模板为空"):
+            self.service.message_template_test_send({
+                "unique_id": "abc_123", "friend": "托尼", "template": "  ",
+            })
+        with self.assertRaisesRegex(AppError, "未找到账号"):
+            self.service.message_template_test_send({
+                "unique_id": "nobody", "friend": "托尼", "template": "x",
+            })
+        self._save_template_test_account(cookies="not-json")
+        with self.assertRaisesRegex(AppError, "Cookies 不是合法 JSON"):
+            self.service.message_template_test_send({
+                "unique_id": "abc_123", "friend": "托尼", "template": "x",
+            })
+
+    def test_message_template_test_send_runs_selected_friend_with_current_template(self):
+        self._save_template_test_account()
+        done = threading.Event()
+        events = []
+        self.service.test_send_event = lambda payload: (events.append(payload), done.set())
+        browser = mock.MagicMock()
+        result_value = {
+            "ok": True, "sent_ok": 1, "sent_fail": 0,
+            "sent_uncertain": 0, "missing": [],
+        }
+        with mock.patch("core.tasks.get_browser", return_value=browser) as get_browser, \
+             mock.patch("core.tasks.do_user_task", return_value=result_value) as do_task:
+            res = self.service.message_template_test_send({
+                "unique_id": "abc_123", "friend": "托尼", "template": "当前模板",
+            })
+            self.assertTrue(res["started"])
+            self.assertTrue(done.wait(5))
+        self.assertEqual(len(events), 1)
+        self.assertTrue(events[0]["ok"])
+        self.assertIn("测试消息已发送给「托尼」", events[0]["message"])
+        self.assertEqual(events[0]["username"], "盖瑞")
+        self.assertEqual(events[0]["friend"], "托尼")
+        get_browser.assert_called_once_with("fp1")
+        browser.close.assert_called_once()
+        args, kwargs = do_task.call_args
+        self.assertIs(args[0], browser)
+        self.assertEqual(args[1], "盖瑞")
+        self.assertEqual(args[2], [{"name": "sessionid", "value": "x"}])
+        self.assertEqual(args[3], ["托尼"])
+        self.assertEqual(kwargs["unique_id"], "abc_123")
+        self.assertEqual(kwargs["fingerprint"], "fp1")
+        self.assertEqual(kwargs["message_template"], "当前模板")
+
+    def test_message_template_test_send_reports_missing_friend_and_blocks_concurrency(self):
+        self._save_template_test_account()
+        entered = threading.Event()
+        release = threading.Event()
+        done = threading.Event()
+        events = []
+        self.service.test_send_event = lambda payload: (events.append(payload), done.set())
+
+        def slow_task(*_args, **_kwargs):
+            entered.set()
+            release.wait(5)
+            return {
+                "ok": True, "sent_ok": 0, "sent_fail": 0,
+                "sent_uncertain": 0, "missing": ["托尼"],
+            }
+
+        with mock.patch("core.tasks.get_browser", return_value=mock.MagicMock()), \
+             mock.patch("core.tasks.do_user_task", side_effect=slow_task):
+            first = self.service.message_template_test_send({
+                "unique_id": "abc_123", "friend": "托尼", "template": "x",
+            })
+            self.assertTrue(first["started"])
+            self.assertTrue(entered.wait(5))
+            with self.assertRaisesRegex(AppError, "已有测试发送任务"):
+                self.service.message_template_test_send({
+                    "unique_id": "abc_123", "friend": "托尼", "template": "x",
+                })
+            release.set()
+            self.assertTrue(done.wait(5))
+        self.assertFalse(events[0]["ok"])
+        self.assertIn("未找到好友", events[0]["message"])
 
 
 if __name__ == "__main__":
