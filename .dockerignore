@@ -44,3 +44,6 @@ app/logo.ico
 tools/
 tests/
 docs/
+
+# 前端构建阶段需要 app/logo.png 作为页面图标（最终镜像会删除）
+!app/logo.png

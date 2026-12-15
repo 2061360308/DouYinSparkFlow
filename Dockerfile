@@ -6,6 +6,9 @@ FROM node:20-slim AS web-builder
 WORKDIR /web
 COPY app/web/ui/package.json app/web/ui/package-lock.json ./
 RUN npm ci --no-audit --no-fund
+# src/main.js 通过 ../../../logo.png 引用仓库的 app/logo.png；
+# 在构建镜像中 /web/src 向上三级是根目录，因此放到 /logo.png。
+COPY app/logo.png /logo.png
 COPY app/web/ui/ ./
 RUN npm run build:web
 
@@ -190,7 +193,8 @@ COPY VERSION ./VERSION
 COPY --from=web-builder /dist /app/app/web/dist
 RUN mkdir -p /app/data
 
-RUN chmod +x /app/docker/entrypoint.sh /app/docker/entrypoint-cron.sh /app/docker/entrypoint-fc.sh /app/docker/run-task.sh /app/docker/apply-config.sh
+RUN rm -f /app/app/logo.png \
+    && chmod +x /app/docker/entrypoint.sh /app/docker/entrypoint-cron.sh /app/docker/entrypoint-fc.sh /app/docker/run-task.sh /app/docker/apply-config.sh
 
 ENV BROWSER_HEADLESS=true \
     DISPLAY=:99 \
