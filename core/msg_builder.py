@@ -154,19 +154,16 @@ def _lunar_day_cn(day: int) -> str:
 
 def _lunar_string(dt: datetime, style: str) -> str:
     try:
-        from lunardate import LunarDate
+        from lunar_lite import solar_to_lunar
 
-        lunar = LunarDate.from_solar_date(dt.year, dt.month, dt.day)
+        lunar = solar_to_lunar(dt)
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"[MSG] 农历转换失败：{type(exc).__name__}: {exc}")
         return "农历不可用"
-    leap = getattr(lunar, "is_leap_month", None)
-    if leap is None:
-        leap = getattr(lunar, "isLeapMonth", False)
-    leap = bool(leap)
-    month = int(lunar.month)
-    day = int(lunar.day)
-    year = int(lunar.year)
+    leap = lunar.is_leap_month
+    month = lunar.month
+    day = lunar.day
+    year = lunar.year
     month_cn = LUNAR_MONTHS[month] if 0 < month < len(LUNAR_MONTHS) else f"{month}月"
     chinese = f"农历{'闰' if leap else ''}{month_cn}{_lunar_day_cn(day)}"
     numeric = f"农历{year}-{'闰' if leap else ''}{month:02d}-{day:02d}"

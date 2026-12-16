@@ -14,7 +14,7 @@ httpx==0.28.1
 idna==3.11
 Jinja2==3.1.6
 jiter==0.13.0
-lunardate==0.3.1
+lunar-lite==0.1.0
 openai==2.30.0
 Pillow==13.0.0
 playwright==1.58.0
