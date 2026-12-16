@@ -161,6 +161,13 @@ class FilterAndDateTests(unittest.TestCase):
         )
         self.assertEqual(messages[0].content, "2026-12-13|2026-12-12|农历2026-11-05")
 
+    def test_lunar_leap_month(self):
+        messages = build_messages(
+            "{{ now('lunar', tz='UTC', lunar_style='both') }}",
+            now=datetime(2025, 7, 25, tzinfo=timezone.utc),
+        )
+        self.assertEqual(messages[0].content, "农历闰六月初一（农历2025-闰06-01）")
+
 
 class LimitAndFallbackTests(unittest.TestCase):
     def test_message_count_limit(self):
