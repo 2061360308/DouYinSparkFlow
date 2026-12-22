@@ -141,23 +141,6 @@ JS_LOGIN_DOM = """(() => ({
   itemCount: document.querySelectorAll('[data-e2e="conversation-item"]').length,
 }))()"""
 
-# 列表"可以开始滚了"（≠ 列表已全量加载）。标题非空、头像已加载、容器有高度。
-JS_LIST_READY = """(() => {
-  const items = document.querySelectorAll('[data-e2e="conversation-item"]');
-  if (items.length === 0) return { ready: false, why: 'no-item', count: 0 };
-  let blank = 0;
-  items.forEach(el => {
-    const t = el.querySelector('.conversationConversationItemtitle');
-    if (!t || !t.textContent.trim()) blank++;
-  });
-  if (blank > 0) return { ready: false, why: 'title-blank', blank, count: items.length };
-  const img = items[0].querySelector('img');
-  if (img && !img.complete) return { ready: false, why: 'avatar-loading', count: items.length };
-  const box = document.querySelector('.conversationConversationListwrapper');
-  if (!box || box.clientHeight <= 0) return { ready: false, why: 'no-container', count: items.length };
-  return { ready: true, count: items.length };
-})()"""
-
 # 采集当前窗口的会话：DOM 字段 + React fiber 里的 conversation 模型。
 # 注意：虚拟列表下这里只返回当前窗口那 7-10 项，不是全部好友。
 JS_COLLECT = """(() => {
@@ -202,18 +185,36 @@ JS_COLLECT = """(() => {
       convId,
       type: conv ? (conv.type ?? null) : null,
       uid: (uidRaw === null || uidRaw === undefined) ? null : String(uidRaw),
-      secUid: conv ? (conv.toParticipantSecUserId ?? null) : null,
+      secUid: conv ? safe(() => conv.toParticipantSecUserId ?? null) : null,
       shortId: conv ? (conv.shortId ?? conv.short_id ?? null) : null,
       participantCount: conv ? (conv.participantCount ?? null) : null,
       title: txt(el, '.conversationConversationItemtitle'),
       desc: txt(el, '.ConversationItemDescwrapper'),
       unread: txt(el, '.ConversationItemUnReadCountim-saas-unreadCountBadge'),
-      isCurrent: has(el, '.conversationConversationItemcurConversation'),
+      isCurrent: el.matches('.conversationConversationItemcurConversation')
+                 || has(el, '.conversationConversationItemcurConversation'),
       isMuted: has(el, '.ConversationItemTagNextToTitlemuteIcon'),
       isOnline: has(el, '.ConversationItemDesconlineStatus'),
       fromFiber: !!conv,
     };
   });
+})()"""
+
+# 与实际扫描共用会话身份提取。头像是装饰资源，不应阻塞扫描。
+JS_LIST_READY = """(() => {
+  const box = document.querySelector('.conversationConversationListwrapper');
+  if (!box || box.clientHeight <= 0) return {ready: false, why: 'no-container', count: 0};
+  const rows = """ + JS_COLLECT + """;
+  const items = document.querySelectorAll('[data-e2e="conversation-item"]');
+  const visible = rows.filter(r => {
+    const el = items[r.index];
+    return box.contains(el) && el.getClientRects().length && el.offsetHeight > 0
+           && getComputedStyle(el).visibility === 'visible';
+  });
+  const usable = visible.filter(r => r.title && r.convId);
+  return {ready: usable.length > 0 && usable.length === visible.length,
+          count: visible.length, usable: usable.length,
+          why: !visible.length ? 'no-item' : 'incomplete-rows'};
 })()"""
 
 # 滚动状态。三个量各管各的，别混：
@@ -255,14 +256,18 @@ JS_WINDOW_FINGERPRINT = """(() => {
 
 JS_EDITOR_EMPTY = """(() => {
   const ed = document.querySelector('[data-e2e="msg-input"] .public-DraftEditor-content')
-          || document.querySelector('.DraftEditor-root [contenteditable="true"]');
+          || document.querySelector('.DraftEditor-root [contenteditable="true"]')
+          || document.querySelector('.messageMsgInput [contenteditable="true"]')
+          || document.querySelector('[data-e2e="msg-input"] [contenteditable="true"]');
   if (!ed) return null;
   return (ed.textContent || '').trim().length === 0;
 })()"""
 
 JS_EDITOR_CLEAR = """(() => {
   const ed = document.querySelector('[data-e2e="msg-input"] .public-DraftEditor-content')
-          || document.querySelector('.DraftEditor-root [contenteditable="true"]');
+          || document.querySelector('.DraftEditor-root [contenteditable="true"]')
+          || document.querySelector('.messageMsgInput [contenteditable="true"]')
+          || document.querySelector('[data-e2e="msg-input"] [contenteditable="true"]');
   if (!ed) return false;
   ed.focus();
   const sel = window.getSelection();
@@ -275,25 +280,11 @@ JS_EDITOR_CLEAR = """(() => {
 })()"""
 
 JS_CURRENT_CONV = """(() => {
-  const el = document.querySelector('.conversationConversationItemcurConversation');
-  if (!el) return null;
-  const t = el.querySelector('.conversationConversationItemtitle');
-  const title = t ? t.textContent.replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim() : null;
-  const idx = [...document.querySelectorAll('[data-e2e="conversation-item"]')].indexOf(el);
-  let convId = null;
-  const keys = Object.keys(el).filter(k => k.startsWith('__reactFiber$'));
-  for (const k of keys) {
-    let f = el[k], d = 0;
-    while (f && d++ < 30) {
-      const p = f.memoizedProps;
-      if (p && p.conversation && (p.conversation.id || p.conversation.conversationId)) {
-        convId = p.conversation.id || p.conversation.conversationId; break;
-      }
-      f = f.return;
-    }
-    if (convId) break;
-  }
-  return { index: idx, title, convId };
+  const rows = """ + JS_COLLECT + """;
+  const selected = rows.filter(r => r.isCurrent);
+  if (selected.length !== 1) return null;
+  const {index, title, convId} = selected[0];
+  return {index, title, convId};
 })()"""
 
 JS_SEL_DIAG = """((p) => {
@@ -408,7 +399,11 @@ JS_MSG_STATE = """(() => {
   return {
     count: items.length,
     lastFromMe: last ? !!last.closest('.MessageBoxContentisFromMe') : null,
-    lastText: last ? last.textContent.trim().slice(0, 80) : null,
+    lastText: last ? last.innerText.trim() : null,
+    pending: !!last?.closest('.MessageBoxContentisFromMe')?.querySelector(
+      '.semi-spin,[class*="im-saas-message-spin"],[data-icon="spin"]'),
+    failed: !!last?.closest('.MessageBoxContentisFromMe')?.querySelector(
+      '[aria-label*="重试"],[title*="重试"],[class*="SendStatusretry"],[class*="sendFailed"]'),
   };
 })()"""
 
@@ -1281,20 +1276,24 @@ class DouyinIM:
         t0 = time.time()
         last = None
         result = {"ready": False, "via": None, "count": 0, "net_complete": False}
+        dom = {}
         while time.time() - t0 < self.ready_timeout:
             try:
                 dom = self.page.evaluate(JS_LIST_READY) or {}
             except Exception:
                 dom = {}
-            if dom.get("ready"):
+            net_complete = bool(self.mon.list_complete)
+            if dom.get("ready") or (net_complete and dom.get("usable", 0) > 0):
                 now = time.time()
-                if last and last["count"] == dom["count"] and now - last["at"] >= 1.2:
-                    result = {"ready": True, "via": "dom-stable",
-                              "count": dom["count"],
-                              "net_complete": bool(self.mon.list_complete)}
+                signature = (dom["count"], dom.get("usable"), dom.get("ready"))
+                if last and last["signature"] == signature and now - last["at"] >= 1.2:
+                    result = {"ready": True, "via": "dom-stable" if dom.get("ready") else "net+dom",
+                              "count": dom["count"], "net_complete": net_complete}
                     break
-                if not last or last["count"] != dom["count"]:
-                    last = {"count": dom["count"], "at": now}
+                if not last or last["signature"] != signature:
+                    last = {"signature": signature, "at": now}
+            else:
+                last = None
             try:
                 self._snooze(300, "等列表就绪")
             except Exception:
@@ -1305,7 +1304,8 @@ class DouyinIM:
                         f"  当前渲染 {result['count']} 个会话"
                         f"  has_more={self.mon.list_has_more}")
         else:
-            logger.warning(f"[LIST] ⚠️ {self.ready_timeout:.0f}s 内未判定列表就绪")
+            logger.warning(f"[LIST] ⚠️ {self.ready_timeout:.0f}s 内未判定列表就绪"
+                           f"  DOM={dom}  net_complete={bool(self.mon.list_complete)}")
         return result
 
     def _finish(self, status, lg, ls=None):
@@ -1905,17 +1905,18 @@ class DouyinIM:
     def _select_and_verify(self, item, attempts=None):
         """选中并校验 conv_id。虚拟化下 nth 会漂，所以每轮都重新定位。
 
-        实验版：每轮换一种点击方式，并同时监听网络信号，
-        用来区分「点击没生效」和「选中了但检测不到」。
+        请求可能来自预加载或上一次点击，仅以选中行的会话 ID 为准。
         """
         want = item.get("conv_id")
-        modes = (("jsclick", "cdp", "mouse") if self._input_mode() == "synth"
-                 else ("mouse", "elclick", "jsclick"))
+        if not want:
+            return False
+        modes = (("jstitle", "jsclick", "elclick") if self._input_mode() == "synth"
+                 else ("mouse", "elclick", "jstitle"))
         if attempts is not None:
             modes = modes[:attempts]
 
-        # 网络信号探针：点开会话一定会打 /v1/message/get_by_conversation
-        probe = {"n": 0, "hit": False, "t": 0.0}
+        # 只统计请求数用于诊断，不解析可能来自预加载的响应体。
+        probe = {"n": 0}
 
         def _on_resp(resp):
             try:
@@ -1925,21 +1926,16 @@ class DouyinIM:
             if "get_by_conversation" not in u:
                 return
             probe["n"] += 1
-            try:
-                b = resp.body() or b""
-            except Exception:
-                b = b""
-            if b and want.encode() in b:
-                probe["hit"] = True
-                probe["t"] = time.time()
 
         self.page.on("response", _on_resp)
         try:
             for i, mode in enumerate(modes, 1):
                 t0 = time.time()
+                if (self._current_conv() or {}).get("convId") == want:
+                    return True
                 idx = self._dom_index_of(want)
                 if idx is None:
-                    self._scroll_to(item.get("data_index", 0) * ROW_HEIGHT)
+                    self._scroll_to((item.get("data_index") or 0) * ROW_HEIGHT)
                     self.page.wait_for_timeout(1200)
                     idx = self._dom_index_of(want)
                     if idx is None:
@@ -1955,20 +1951,10 @@ class DouyinIM:
                 cur = None
                 for _ in range(12):          # 最多 ~2.4s，出现即退出
                     cur = self._current_conv()
-                    if cur and (not want or not cur.get("convId") or cur["convId"] == want):
-                        break
-                    if probe["hit"] and probe["t"] >= t0:
-                        break
+                    if cur and cur.get("convId") == want:
+                        logger.info(f"[SEL] ✅ 成功 方式={mode}  conv_id={want}")
+                        return True
                     self.page.wait_for_timeout(200)
-                net = probe["hit"] and probe["t"] >= t0
-
-                if cur and (not want or not cur.get("convId") or cur["convId"] == want):
-                    logger.warning(f"[SEL] ✅ 成功 方式={mode}  网络信号={net}  "
-                                   f"conv_id={cur.get('convId')}  title={cur.get('title')}")
-                    return True
-                if net:
-                    logger.warning(f"[SEL] ✅ 成功（仅网络信号，DOM 无选中态）方式={mode}  conv_id={want}")
-                    return True
 
                 try:
                     diag = self.page.evaluate(JS_SEL_DIAG, {
@@ -2001,7 +1987,7 @@ class DouyinIM:
         return None
 
     JS_INPUT_HOOK = """(() => {
-      if (window.__imevHooked) return;
+      if (window.__imevHooked) return 'already-installed';
       window.__imevHooked = true;
       window.__imev = [];
       for (const t of ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click']) {
@@ -2037,7 +2023,7 @@ class DouyinIM:
         el = handle.as_element()
         if el is None:
             raise RuntimeError(f"下标 #{index} 上没有会话元素")
-        el.scroll_into_view_if_needed()
+        el.scroll_into_view_if_needed(timeout=3000)
         box = el.bounding_box()
         if not box:
             raise RuntimeError(f"下标 #{index} 的元素不可见")
@@ -2045,7 +2031,7 @@ class DouyinIM:
         y = box["y"] + min(box["height"] / 2, 26)
 
         if mode == "elclick":
-            el.click()
+            el.click(timeout=3000)
         elif mode == "focusmouse":
             try:
                 self.page.bring_to_front()
@@ -2054,12 +2040,14 @@ class DouyinIM:
             self.page.mouse.move(x, y)
             self.page.mouse.down()
             self.page.mouse.up()
-        elif mode == "jsclick":
-            self.page.evaluate(
-                "(i) => { const e = document.querySelectorAll('[data-e2e=\"conversation-item\"]')[i];"
-                " if(e){ e.dispatchEvent(new MouseEvent('mousedown',{bubbles:true}));"
-                " e.dispatchEvent(new MouseEvent('mouseup',{bubbles:true}));"
-                " e.dispatchEvent(new MouseEvent('click',{bubbles:true})); } }", index)
+        elif mode in ("jsclick", "jstitle"):
+            el.evaluate("""(row, useTitle) => {
+              const title = row.querySelector('.conversationConversationItemtitle');
+              const target = useTitle && title ? title : row;
+              for (const type of ['mousedown', 'mouseup', 'click']) {
+                target.dispatchEvent(new MouseEvent(type, {bubbles:true, cancelable:true, view:window}));
+              }
+            }""", mode == "jstitle")
         elif mode == "cdp":
             cdp = self.page.context.new_cdp_session(self.page)
             try:
@@ -2154,9 +2142,12 @@ class DouyinIM:
             }
         confirmed = bool(result.get("ok") and wait_receipt)
         result["ok"] = confirmed
-        result["delivery_state"] = (
-            "confirmed" if confirmed else "uncertain" if send_attempted else "not_sent"
-        )
+        if confirmed:
+            result["delivery_state"] = "confirmed"
+        elif result.get("rejected"):
+            result["delivery_state"] = "failed"
+        else:
+            result["delivery_state"] = "uncertain" if send_attempted else "not_sent"
         result["safe_to_retry"] = not confirmed and not send_attempted
         if result["delivery_state"] == "uncertain":
             result.setdefault("reason", "已尝试发送但结果无法确认；为避免重复，不自动重试")
@@ -2241,8 +2232,16 @@ class DouyinIM:
                 if i != len(lines) - 1:
                     self.page.keyboard.press("Shift+Enter")
 
+        msg_before = dict(self._msg_state())
+        conv_id = hit.get("conv_id")
+        if wait_receipt and conv_id:
+            msg_before["conv_id"] = conv_id
+            try:
+                ids = {m["id"] for m in self.read_chat_messages(conv_id)}
+                msg_before.update(ids=ids, started=time.time())
+            except Exception:
+                logger.debug("[SEND] 无法获取发送前消息快照，跳过历史记录确认")
         sends_before = len(self.mon.sends)
-        msg_before = self._msg_state()
 
         # ③ 发送：按钮优先（有内容时变红可点），退化到回车
         before_send()
@@ -2261,14 +2260,17 @@ class DouyinIM:
                 f'status="{h["status"]}" message_id={h["message_id"] or "-"}')
         if rc["dom"]:
             logger.debug(f"[SEND] ✅ DOM 确认：消息数 {msg_before.get('count', '?')} "
-                         f"→ {rc['dom']['count']}，最后一条是自己发的")
+                         f"→ {rc['dom']['count']}，message_id={rc['dom'].get('message_id') or '-'}")
+        if rc["http"] and not rc["ok"]:
+            return {"ok": False, "rejected": True, "conv_id": conv_id,
+                    "reason": f"服务端发送失败，code={rc['http']['code']}"}
         if not rc["ok"]:
             logger.warning(f"[SEND] ⚠️ {timeout:.0f}s 内没拿到回执（可能走 WS 通道，或发送被拦）")
         return {
             "ok": rc["ok"],
             "via": ("http+dom" if rc["http"] and rc["dom"] else
                     "http" if rc["http"] else "dom" if rc["dom"] else None),
-            "message_id": (rc["http"] or {}).get("message_id"),
+            "message_id": (rc["http"] or rc["dom"] or {}).get("message_id"),
             "code": (rc["http"] or {}).get("code"),
             "status": (rc["http"] or {}).get("status"),
             "conv_id": hit.get("conv_id"),
@@ -2332,30 +2334,47 @@ class DouyinIM:
         return "enter"
 
     def _wait_receipt(self, sends_before, msg_before, text, timeout):
-        """回执双确认：HTTP 监听（权威）+ DOM（WS 通道下补位）。"""
-        t0 = time.time()
-        http = dom = None
-        while time.time() - t0 < timeout:
-            if http is None:
-                for rec in self.mon.sends[sends_before:]:
-                    if rec.get("ok"):
-                        http = rec
-                        break
-            if dom is None:
+        """优先使用明确的服务端响应，WS 发送也可从会话中核对新增消息。"""
+        start = next_check = time.monotonic()
+        expected = "\n".join(split_message_lines(text or "")).strip()
+        conv_id = msg_before.get("conv_id")
+        while time.monotonic() - start < timeout:
+            receipts = self.mon.sends[sends_before:]
+            for rec in receipts:
+                if not rec.get("ok") and (rec.get("code") not in (None, 0) or rec.get("status")):
+                    return {"ok": False, "http": rec, "dom": None}
+            for rec in receipts:
+                if rec.get("ok"):
+                    return {"ok": True, "http": rec, "dom": None}
+
+            now = time.monotonic()
+            if now >= next_check:
+                next_check = now + 0.5
                 st = self._msg_state()
-                if (st.get("count", 0) > msg_before.get("count", 0)
-                        and st.get("lastFromMe")):
-                    head = (text or "")[:8]
-                    if not head or (st.get("lastText") or "").startswith(head):
-                        dom = st
-            if http and dom:
-                break
-            if http and time.time() - t0 > 1.0:
-                break
-            if dom and time.time() - t0 > 2.0:
-                break
+                if conv_id and expected and "ids" in msg_before:
+                    # 虚拟列表长度可能固定，最后一条也可能已经是对方的回复。
+                    try:
+                        messages = self.read_chat_messages(conv_id)
+                    except Exception:
+                        messages = []
+                    for m in messages:
+                        mid = m["id"]
+                        if (m["from_me"] and mid.isdecimal() and int(mid) > 0
+                                and mid not in msg_before["ids"]
+                                and m["created_at"] >= int(msg_before["started"])
+                                and m["text"].replace("\r\n", "\n").strip() == expected):
+                            return {"ok": True, "http": None,
+                                    "dom": {"count": st.get("count"), "message_id": mid}}
+
+                # 没有模型数据的旧页面仍允许完整文字匹配，排除发送中和失败气泡。
+                if (now - start >= 2 and "count" in msg_before
+                        and st.get("count", 0) > msg_before["count"] and st.get("lastFromMe")
+                        and not st.get("pending") and not st.get("failed")
+                        and (not expected or (st.get("lastText") or "").strip() == expected)
+                        and (not conv_id or (self._current_conv() or {}).get("convId") == conv_id)):
+                    return {"ok": True, "http": None, "dom": st}
             self.page.wait_for_timeout(150)
-        return {"ok": bool(http or dom), "http": http, "dom": dom}
+        return {"ok": False, "http": None, "dom": None}
 
     # -------------------------------------------------------------- 其它
 

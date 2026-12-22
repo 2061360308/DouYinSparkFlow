@@ -14,7 +14,7 @@ import hmac
 import json
 import re
 import time
-from urllib.parse import quote_plus
+from urllib.parse import parse_qs, quote_plus, urlsplit
 
 import requests
 
@@ -123,26 +123,52 @@ def _bark(item, content):
     _get(f"{url}/{quote_plus(content)}")
 
 
+def _qywx_request(stage, request, url, **kwargs):
+    # 企业微信业务失败也会返回 HTTP 200。URL 和原始错误消息可能包含密钥。
+    try:
+        body = request(url, **kwargs).json()
+    except requests.RequestException as exc:
+        status = exc.response.status_code if exc.response is not None else None
+        detail = f"HTTP {status}" if status else "请检查网络、地址和响应格式"
+        raise RuntimeError(f"企业微信{stage}请求失败，{detail}") from None
+    except ValueError:
+        raise RuntimeError(f"企业微信{stage}未返回有效 JSON") from None
+    code = body.get("errcode") if isinstance(body, dict) else None
+    if type(code) is not int:
+        raise RuntimeError(f"企业微信{stage}响应缺少有效 errcode")
+    if code:
+        hint = {
+            93000: "请检查机器人是否启用及 Webhook Key",
+            60020: "请检查应用可信 IP",
+            40013: "请检查 CorpID",
+            40001: "请检查应用凭据",
+        }.get(code, "请核对企业微信配置和发送权限")
+        raise RuntimeError(f"企业微信{stage}失败，errcode={code}，{hint}")
+    if any(body.get(k) for k in ("invaliduser", "invalidparty", "invalidtag", "unlicenseduser")):
+        raise RuntimeError("企业微信部分或全部接收人无效，请检查应用可见范围和接收人授权")
+    return body
+
+
 def _qywx_robot(item, content):
-    _post(
-        f"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={item['qywx_key']}",
-        data=json.dumps({"msgtype": "text", "text": {"content": content}}),
+    endpoint = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send"
+    key = item["qywx_key"].strip()
+    if key.startswith(endpoint + "?"):
+        keys = parse_qs(urlsplit(key).query).get("key", [])
+        key = keys[0] if len(keys) == 1 else ""
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", key):
+        raise ValueError("请填写有效的企业微信群机器人 Webhook 地址或 Key")
+    _qywx_request(
+        "机器人推送", _post, endpoint, params={"key": key},
+        json={"msgtype": "text", "text": {"content": content}},
     )
 
 
 def _qywx_app(item, content):
     base_url = (item.get("qywx_origin") or "https://qyapi.weixin.qq.com").rstrip("/")
-    token = (
-        _get(
-            f"{base_url}/cgi-bin/gettoken",
-            params={
-                "corpid": item["qywx_corpid"],
-                "corpsecret": item["qywx_corpsecret"],
-            },
-        )
-        .json()
-        .get("access_token")
-    )
+    token = _qywx_request(
+        "获取令牌", _get, f"{base_url}/cgi-bin/gettoken",
+        params={"corpid": item["qywx_corpid"], "corpsecret": item["qywx_corpsecret"]},
+    ).get("access_token")
     if not token:
         raise RuntimeError("获取企业微信 access_token 失败")
     media_id = (item.get("qywx_media_id") or "").strip()
@@ -176,9 +202,9 @@ def _qywx_app(item, content):
                 "btntxt": "开源项目",
             },
         }
-    _post(
-        f"{base_url}/cgi-bin/message/send?access_token={token}",
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+    _qywx_request(
+        "应用推送", _post, f"{base_url}/cgi-bin/message/send",
+        params={"access_token": token}, json=payload,
     )
 
 

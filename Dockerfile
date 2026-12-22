@@ -185,6 +185,8 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends cron procps util-linux \
     && rm -rf /var/lib/apt/lists/*
 
+# 无头登录页无法操作 Chromium 原生外部协议确认框。
+COPY docker/chromium-policy.json /etc/chromium/policies/managed/spark-flow.json
 COPY requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir -r /tmp/requirements.txt
 
