@@ -105,7 +105,7 @@ NOTIFY_TYPES = [
         "id": "qywx_robot",
         "label": "企业微信群机器人",
         "fields": [
-            {"key": "qywx_key", "label": "Webhook Key", "required": True},
+            {"key": "qywx_key", "label": "Webhook 地址或 Key", "required": True},
         ],
     },
     {
