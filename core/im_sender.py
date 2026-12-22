@@ -30,7 +30,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from app import paths
 from core import video_pool
-from core.douyin_im import ImMonitor, SEL_SEND_BTN_READY, _first_visible, _safe_click
+from core.douyin_im import ImMonitor, SEL_SEND_BTN_READY, _first_visible
 
 if TYPE_CHECKING:
     from core.douyin_im import DouyinIM
@@ -57,10 +57,10 @@ FILE_SEND_CANCEL_BTNS = (
 )
 
 STICKER_BUTTONS = (
-    'svg.messageMsgInputiconAction',
     'button[aria-label*="表情"]',
     '[role="button"][aria-label*="表情"]',
     '[title*="表情"]',
+    'svg.messageMsgInputiconAction',
 )
 STICKER_PANELS = (
     # 真实面板容器：<div class="componentsemojiemojiPanel"><div class="componentsemojitabPanel">…表情项…
@@ -558,7 +558,31 @@ def _climb_to_sticker_item(locator):
     return locator
 
 
-def _click_sticker_item(item) -> None:
+def _open_stickers(page, synth: bool) -> bool:
+    """只重试打开面板。真实点击未抛错也可能被吞，以可见内容为准。"""
+    visible = page.locator(".emojiEmojiItememojiItem:visible, .componentsemojiemojiPanel:visible")
+    if visible.count():
+        return synth
+    for selector in STICKER_BUTTONS:
+        button = _first_visible(page, (selector,))
+        if button is None:
+            continue
+        for synthetic in ([True] if synth else [False, True]):
+            if visible.count():
+                return synthetic
+            try:
+                if synthetic:
+                    button.dispatch_event("click", timeout=3000)
+                else:
+                    button.click(timeout=3000)
+                visible.first.wait_for(state="visible", timeout=3000)
+                return synthetic
+            except Exception:
+                continue
+    raise RuntimeError("未找到可用表情按钮或点击后面板未打开")
+
+
+def _click_sticker_item(item, synth: bool) -> None:
     """点击一次即可发送。优先点击表情图，允许事件冒泡到外层项。"""
     target = item.evaluate_handle("""el =>
         el.querySelector('[data-apm-action="EmojiItem"]') || el.querySelector('img') || el
@@ -566,7 +590,10 @@ def _click_sticker_item(item) -> None:
     if target is None:
         raise RuntimeError("表情项已失效")
     try:
-        target.click(timeout=3000)
+        if synth:
+            target.dispatch_event("click")
+        else:
+            target.click(timeout=3000)
     finally:
         target.dispose()
 
@@ -576,37 +603,7 @@ def send_sticker(im: "DouyinIM", sticker: Sticker, timeout: float = 20.0) -> dic
     sends_before, msg_before = im.snapshot_send_state()
     attempted = False
     try:
-        button = _first_visible(im.page, STICKER_BUTTONS)
-        if button is None:
-            return _make_result(False, False, reason="找不到表情按钮")
-        if not _safe_click(button):
-            return _make_result(False, False, reason="点击表情按钮失败")
-        # 等面板渲染出表情项（最多 ~3s，避免固定 sleep 不够导致后续查找失败）
-        opened = False
-        for _ in range(30):
-            try:
-                if im.page.locator(".emojiEmojiItememojiItem").count() > 0:
-                    opened = True
-                    break
-            except Exception:
-                pass
-            im.page.wait_for_timeout(100)
-        if not opened:
-            # 首个按钮可能不是表情按钮，逐个尝试其它候选，直到表情项出现
-            for selector in STICKER_BUTTONS:
-                try:
-                    cand = im.page.locator(selector).first
-                    if cand.count() and cand.is_visible():
-                        _safe_click(cand)
-                        for _ in range(20):
-                            if im.page.locator(".emojiEmojiItememojiItem").count() > 0:
-                                opened = True
-                                break
-                            im.page.wait_for_timeout(100)
-                    if opened:
-                        break
-                except Exception:
-                    continue
+        synth = _open_stickers(im.page, getattr(im, "_input_mode", lambda: "real")() == "synth")
         panel = _first_visible(im.page, STICKER_PANELS)
         # 面板 selector 可能随抖音改版变化；找不到也不直接失败，
         # 改为整页搜索表情项（表情项类名更稳定）。
@@ -615,18 +612,27 @@ def send_sticker(im: "DouyinIM", sticker: Sticker, timeout: float = 20.0) -> dic
         except Exception:
             total_items = -1
         logger.info(
-            f"[STICKER] 按钮后表情项已出现={opened} 面板={'命中' if panel is not None else '未命中'} "
+            f"[STICKER] 合成点击={synth} 面板={'命中' if panel is not None else '未命中'} "
             f"页面表情项数={total_items} 目标={sticker.name}"
         )
         if panel is not None and sticker.category:
             try:
                 category = panel.get_by_text(sticker.category, exact=True)
                 if category.count() and category.first.is_visible():
-                    _safe_click(category.first)
+                    if synth:
+                        category.first.dispatch_event("click", timeout=3000)
+                    else:
+                        category.first.click(timeout=3000)
                     im.page.wait_for_timeout(300)
             except Exception:
                 pass
 
+        # 面板外壳可能先于内容渲染，避免在空面板中立即判定查找失败。
+        try:
+            im.page.locator(".emojiEmojiItememojiItem:visible").first.wait_for(
+                state="visible", timeout=2500)
+        except Exception:
+            pass  # 仍允许通过面板内的无障碍名称定位
         item = _find_sticker_item(panel, sticker, page=im.page)
         if item is None:
             # 打印所有候选描述，便于改正版后定位名字是否对得上
@@ -637,7 +643,7 @@ def send_sticker(im: "DouyinIM", sticker: Sticker, timeout: float = 20.0) -> dic
             logger.warning(f"[STICKER] 找不到原生表情：{sticker.name}；面板里现有：{names}")
             return _make_result(False, False, reason=f"找不到原生表情：{sticker.name}")
         attempted = True
-        _click_sticker_item(item)
+        _click_sticker_item(item, synth)
         result = _wait_media_state(im, sends_before, msg_before, timeout)
         logger.info(
             f"[STICKER] {sticker.name} -> {'成功' if result['ok'] else '未确认'}"

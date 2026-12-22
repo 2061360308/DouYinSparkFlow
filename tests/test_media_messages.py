@@ -12,7 +12,7 @@ from app.paths import browser_binary
 from core.ai.config import AIConfig
 from core.ai.engine import ReplyEngine
 from core.ai.runner import run_account
-from core.douyin_im import JS_CHAT_MESSAGES
+from core.douyin_im import DouyinIM, JS_CHAT_MESSAGES, JS_EDITOR_EMPTY
 from core.im_sender import (
     JS_MARK_SHARE_PANEL, JS_MARK_SHARE_ROW, JS_WATCH_SHARE, Sticker,
     _random_video, _share_to_friend, send_image, send_sticker, share_video_to_friend,
@@ -31,6 +31,72 @@ class ChromiumCase(unittest.TestCase):
     def tearDownClass(cls):
         cls.browser.close()
         cls.pw.stop()
+
+
+class HeadlessConversationTests(ChromiumCase):
+    def setUp(self):
+        self.page = self.browser.new_page()
+        self.addCleanup(self.page.close)
+        self.page.set_content("""
+            <div class="conversationConversationListwrapper">
+              <div data-e2e="conversation-item" id="row"><img>
+                <span class="conversationConversationItemtitle"
+                      onclick="this.classList.add('conversationConversationItemcurConversation')">好友</span>
+              </div>
+              <div data-e2e="conversation-item" style="height: 20px"></div>
+            </div>
+            <script>
+              row.__reactProps$test = {conversation:{id:'target'}};
+              Object.defineProperty(document.querySelector('img'), 'complete', {value:false});
+            </script>
+        """)
+        self.im = object.__new__(DouyinIM)
+        self.im.page = self.page
+        self.im.mon = SimpleNamespace(list_complete=True, list_has_more=False)
+        self.im.ready_timeout = 2.5
+        self.im._input_mode_cache = "synth"
+
+    def test_final_page_with_placeholder_and_unloaded_avatar(self):
+        self.assertEqual(self.im._wait_list_ready(None)["via"], "net+dom")
+
+    def test_placeholder_before_last_page_waits(self):
+        self.im.mon.list_complete = False
+        self.im.ready_timeout = 1.6
+        self.assertFalse(self.im._wait_list_ready(None)["ready"])
+
+    def test_network_alone_cannot_confirm_list(self):
+        self.page.evaluate("row.hidden=true")
+        self.im.ready_timeout = 1.6
+        self.assertFalse(self.im._wait_list_ready(None)["ready"])
+
+    def test_react_props_on_row_with_nested_active_title(self):
+        self.assertTrue(self.im._select_and_verify({"conv_id": "target"}, attempts=1))
+        self.assertEqual(self.im.current_conversation()["convId"], "target")
+        self.page.evaluate("row.className='conversationConversationItemcurConversation'")
+        self.assertEqual(self.im.current_conversation()["convId"], "target")
+
+    def test_fixed_window_receipt_uses_original_conversation_and_server_id(self):
+        self.im._state = {"user_id": "me"}
+        self.page.evaluate("""() => {
+          row.classList.add('conversationConversationItemcurConversation');
+          window.message = document.createElement('div');
+          message.dataset.e2e = 'msg-item-content';
+          document.body.append(message);
+          message.__reactFiber$test = {memoizedProps: {message: {
+            serverId: "123", createdAt: Date.now(), conversationId: "target",
+            sender: "me", content: {text: "你好🔥"}
+          }}};
+        }""")
+        before = {"count": 1, "conv_id": "target", "started": time.time() - 1, "ids": {"122"}}
+        self.im.mon.sends = []
+        result = self.im._wait_receipt(0, before, "你好🔥", 0.5)
+        self.assertEqual(result["dom"]["message_id"], "123")
+        self.page.evaluate("message.__reactFiber$test.memoizedProps.message.conversationId = 'other'")
+        self.assertFalse(self.im._wait_receipt(0, before, "你好🔥", 0.2)["ok"])
+
+    def test_empty_editor_uses_same_selectors_as_typing(self):
+        self.page.set_content('<div data-e2e="msg-input"><div contenteditable="true">你好</div></div>')
+        self.assertIs(self.page.evaluate(JS_EDITOR_EMPTY), False)
 
 
 class MediaDeliveryTests(ChromiumCase):
@@ -166,6 +232,23 @@ class MediaDeliveryTests(ChromiumCase):
         self.assertEqual(result["delivery_state"], "not_sent")
         self.assertIn("同名", result["reason"])
         self.assertEqual(clicks, [])
+
+    def test_sticker_swallowed_real_click_and_synthetic_send_once(self):
+        for mode in ("real", "synth"):
+            with self.subTest(mode=mode):
+                self.im._input_mode = lambda: mode
+                self.page.set_content("""
+                    <button title="表情" onclick="if (!event.isTrusted) panel.hidden=false">表情</button>
+                    <div class="componentsemojiemojiPanel" id="panel" hidden>
+                      <div class="emojiEmojiItememojiItem" onclick="if(!event.isTrusted) sent++">
+                        <div class="emojiEmojiItememojiItemDesc">续火花</div>
+                      </div>
+                    </div><script>window.sent=0</script>
+                """)
+                result = send_sticker(self.im, Sticker("续火花"), timeout=0.2)
+                self.assertEqual(self.page.evaluate("sent"), 1)
+                self.assertEqual(result["delivery_state"], "uncertain")
+                self.assertFalse(result["safe_to_retry"])
 
     def test_delayed_sticker_panel_close_clicks_once(self):
         self.page.set_content("""

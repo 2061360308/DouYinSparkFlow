@@ -54,6 +54,16 @@ class DeliveryTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertFalse(result["safe_to_retry"])
 
+    def test_explicit_http_rejection_is_a_failure_without_retry(self):
+        self.im._wait_receipt.return_value = {
+            "ok": False, "dom": None,
+            "http": {"ok": False, "code": 9, "status": "rejected", "message_id": None},
+        }
+        result = self.im.type_and_send(self.hit, "测试消息")
+        self.assertEqual(result["delivery_state"], "failed")
+        self.assertFalse(result["safe_to_retry"])
+        self.im._click_send.assert_called_once()
+
     def test_http_confirmation_is_success(self):
         self.im._wait_receipt.return_value = {
             "ok": True, "dom": None,
