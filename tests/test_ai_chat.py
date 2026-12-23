@@ -109,10 +109,26 @@ class ReplyEngineTests(unittest.TestCase):
         pending = self.engine.prepare('group', [row('member')], is_group=True)
         self.assertEqual(pending.text, '[未识别成员] 你好')
 
+    def test_group_mention_only_filters_before_batching_and_preserves_manual_reply(self):
+        self.engine.config.group_mention_only = True
+        ordinary = row('1', '@同名用户')
+        mention = {**row('2', '有空吗', at=102), 'mentions_me': True}
+        other = {**row('3', '旁人的消息', at=103), 'mentions_me': False}
+        self.assertIsNone(self.engine.prepare('group', [ordinary, other], is_group=True))
+        self.assertIsNotNone(self.engine.prepare('private', [ordinary]))
+        rows = [ordinary, mention, other]
+        pending = self.engine.prepare('group', rows, is_group=True)
+        self.assertEqual(pending.ids, ('2',))
+        self.assertEqual(pending.text, '[未识别成员] 有空吗')
+        # 生成期间自己手动回复，即使该回复没有 @，也须取消待发消息。
+        rows.append(row('4', '有空', at=104, own=True))
+        self.assertIsNone(self.engine.prepare('group', rows, is_group=True))
+
 
 class ConfigTests(unittest.TestCase):
     def test_multiple_providers_and_target_lists_roundtrip(self):
         config = Config(ai_chat=ai_config(), accounts=[Account(unique_id="a", targets=["续火"], ai_targets=["陪聊"])])
+        config.ai_chat.group_mention_only = True
         config.ai_chat.providers.append(ProviderConfig(id="custom", name="自建服务", kind="openai-compatible", base_url="http://localhost:1234/v1", api_key="local", model="my-model"))
         config.ai_chat.system_prompt = "包含单引号 '、中文、换行\n和双引号 \""
         with tempfile.TemporaryDirectory() as tmp:
@@ -128,6 +144,7 @@ class ConfigTests(unittest.TestCase):
         config = Config.from_env_map({"TASKS": json.dumps([{"unique_id": "a", "targets": ["旧好友"]}])})
         self.assertEqual(config.accounts[0].ai_targets, [])
         self.assertEqual(config.ai_chat.providers[0].api_key, "")
+        self.assertFalse(config.ai_chat.group_mention_only)
 
     def test_validation(self):
         config = ai_config()
@@ -135,6 +152,8 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(ValueError):config.selected()
         with self.assertRaises(ValueError):AIConfig.from_value({'poll_interval': 0})
         with self.assertRaises(ValueError):AIConfig.from_value({'providers': []})
+        with self.assertRaises(ValueError):
+            AIConfig.from_value({'group_mention_only': 'false'})
 
     def test_invalid_config_can_be_repaired_in_ui(self):
         with tempfile.TemporaryDirectory() as tmp:

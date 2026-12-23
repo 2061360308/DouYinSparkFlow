@@ -37,6 +37,7 @@ class AIConfig:
     max_tokens: int = 512
     max_reply_chars: int = 500
     request_timeout: int = 30
+    group_mention_only: bool = False
 
     def to_dict(self):
         return asdict(self)
@@ -59,6 +60,10 @@ class AIConfig:
         for key in ("active_provider", "system_prompt"):
             if key in value:
                 setattr(default, key, str(value[key] or ""))
+        if "group_mention_only" in value:
+            if not isinstance(value["group_mention_only"], bool):
+                raise ValueError("group_mention_only 必须是布尔值")
+            default.group_mention_only = value["group_mention_only"]
         limits = {
             "poll_interval": (2, 120), "cooldown": (0, 3600),
             "context_turns": (1, 30), "max_tokens": (32, 4096),

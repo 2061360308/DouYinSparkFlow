@@ -43,7 +43,9 @@
     <section class="card">
       <h2>陪聊好友与群聊</h2>
       <p class="hint">与续火花名单独立。可选好友或群名；重名时输入会话 ID，好友也可用抖音号或 UID。</p>
-      <p class="hint">选中的群聊会回复群成员的新文字、emoji、表情及视频分享消息，无需 @；连续消息合并回复，并沿用回复间隔。不会自动加入未选择的群。</p>
+      <el-checkbox v-model="ai.group_mention_only" :disabled="status.running" @change="change">群聊仅在被 @ 时回复</el-checkbox>
+      <p class="hint" v-if="ai.group_mention_only">仅将明确 @ 当前账号的群消息发给 AI。@所有人、手打昵称或无法识别提及对象的消息会跳过。私聊不受影响。</p>
+      <p class="hint" v-else>选中的群聊无需 @ 也会触发回复。连续消息合并回复，并沿用回复间隔。</p>
       <p v-if="!config.accounts.length" class="hint">请先在「账户配置」中添加并登录账号。</p>
       <div v-for="account in config.accounts" :key="account.unique_id" class="account-row">
         <label class="label">{{ account.username || account.unique_id }}</label>
