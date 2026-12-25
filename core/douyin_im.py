@@ -415,6 +415,14 @@ JS_CHAT_MESSAGES = """(identity) => {
   const convId = typeof identity === 'string' ? identity : identity.conv_id;
   const selfUid = typeof identity === 'string' ? '' : String(identity.self_uid || '');
   const includeMedia = typeof identity === 'object' && !!identity.include_media;
+  // 仅认明确的目标 UID。@所有人（0）、同名文本和缺失的身份都不能触发回复。
+  const mentionsMe = msg => {
+    if (!selfUid || selfUid === '0') return false;
+    const raw = msg.ext?.['s:mentioned_users'];
+    const ids = typeof raw === 'string' && raw ? raw.split(',') : msg.mentionedUsers;
+    return Array.isArray(ids) && ids.some(id =>
+      (typeof id === 'string' || Number.isSafeInteger(id)) && String(id).trim() === selfUid);
+  };
   const clean = value => typeof value === 'string' ? value.trim().slice(0, 500) : '';
   const mediaText = (content, el) => {
     if (!includeMedia || !content || typeof content !== 'object') return '';
@@ -475,6 +483,7 @@ JS_CHAT_MESSAGES = """(identity) => {
         ? sender === selfUid : !!el.closest('.MessageBoxContentisFromMe');
       const order = String(msg.orderInConversation ?? msg.indexInConversation ?? '');
       result.push({id, text: text.trim(), created_at: timestamp, from_me: fromMe,
+                   mentions_me: mentionsMe(msg),
                    sender_id: typeof sender === 'string' ? sender : '',
                    order: /^\\d+$/.test(order) ? order : ''});
     } catch (_) { /* 未识别的媒体/系统消息跳过 */ }

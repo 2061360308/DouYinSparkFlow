@@ -329,6 +329,7 @@ class MediaMessageTests(ChromiumCase):
                 serverId:r.id || String(i+1), conversationId:r.conv || 'a',
                 createdAt:new Date((101+i)*1000), orderInConversation:String(i+1),
                 sender:r.own?'self':'friend', isMyMessage:true,
+                mentionedUsers:r.mentionedUsers, ext:r.ext,
                 content:r.raw || JSON.stringify(r.content)
               }}};
               document.querySelector('#messages').append(el);
@@ -336,6 +337,16 @@ class MediaMessageTests(ChromiumCase):
             return page.evaluate(JS_CHAT_MESSAGES, {'conv_id':'a', 'self_uid':'self', 'include_media':include_media})
         finally:
             page.close()
+
+    def test_group_mentions_require_exact_uid_not_display_text(self):
+        rows = self.read([
+            {'content': {'text': '@同名用户'}},
+            {'content': {'text': '大家好'}, 'ext': {'s:mentioned_users': '0'}},
+            {'content': {'text': '你好'}, 'mentionedUsers': ['self-other']},
+            {'content': {'text': '你好'}, 'ext': {'s:mentioned_users': 'other,self'}},
+            {'content': {'text': '你好'}, 'mentionedUsers': ['self']},
+        ])
+        self.assertEqual([r['mentions_me'] for r in rows], [False, False, False, True, True])
 
     def test_video_share_requires_one_exact_recipient(self):
         page = self.browser.new_page()

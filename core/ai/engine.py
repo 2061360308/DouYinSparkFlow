@@ -59,6 +59,9 @@ class ReplyEngine:
                     and ((int(r["order"]) > max(self.baselines[conv_id], own_order)) if use_order else
                          (r.get("created_at", 0) >= self.started_at and r.get("created_at", 0) > own_at))
                     and (conv_id, str(r["id"])) not in self.seen and r.get("text")]
+        # 先用全部消息判断是否已手动回复，再过滤群消息，避免把旁人的闲聊一起发给模型。
+        if is_group and self.config.group_mention_only:
+            incoming = [r for r in incoming if r.get("mentions_me") is True]
         if not incoming:
             return None
         texts = []
