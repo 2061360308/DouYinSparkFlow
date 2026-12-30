@@ -2,14 +2,15 @@
 
 把桌面端 app 的 Vue 界面和 ``app/web/bridge.py`` 暴露成 HTTP：
 
-    GET  /                    注入 bridge shim 的 index.html
+    GET  /                    登录表单或注入 bridge shim 的 index.html
+    POST /login               验证用户名和密码，签发会话
+    POST /logout              注销当前会话
     POST /api/call            {method, payload} -> bridge.call
     GET  /api/poll?since=N    事件增量（登录进度、日志、browser_event 等）
     GET  /api/browser/frame   当前登录会话最新截图（base64 JPEG + viewport）
     POST /api/input           鼠标/键盘事件转发给 Playwright
 
-鉴权使用 Basic Auth（用户名 CONSOLE_USER，密码 CONSOLE_TOKEN）。
-浏览器首次访问会被原生弹窗要求输入用户名/密码。
+网页表单登录后使用服务端会话。API 仍接受脚本显式发送的 Basic 凭据。
 """
 
 from __future__ import annotations
@@ -19,12 +20,15 @@ import hmac
 import json
 import mimetypes
 import os
+import secrets
 import signal
 import threading
 import time
 from collections import deque
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from time import monotonic
 from urllib.parse import parse_qs, urlparse
 
 from app.paths import APP_DIR
@@ -36,7 +40,9 @@ CONSOLE_HOST = os.getenv("CONSOLE_HOST", "0.0.0.0")
 CONSOLE_PORT = int(os.getenv("CONSOLE_PORT") or "8080")
 CONSOLE_USER = os.getenv("CONSOLE_USER", "admin")
 CONSOLE_TOKEN = os.getenv("CONSOLE_TOKEN", "").strip()
-REALM = "DouYinSparkFlow Console"
+LOGIN_PAGE = Path(__file__).with_name("login.html")
+SESSION_COOKIE = "spark_console_session"
+SESSION_TTL = 12 * 60 * 60
 UI_INDEX = Path(__file__).resolve().parent / "dist" / "index.html"
 
 _BRIDGE_SHIM = r"""
@@ -56,17 +62,25 @@ _BRIDGE_SHIM = r"""
     get: function () { return pyOn; },
     set: function (fn) { pyOn = fn; flush(); }
   });
+  function checkSession(r) {
+    if (r.status === 401) {
+      window.location.replace("./login");
+      throw new Error("登录已过期");
+    }
+    return r;
+  }
   window.$py = function (method, payload) {
     return fetch("api/call", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       credentials: "same-origin",
       body: JSON.stringify({ method: method, payload: payload === undefined ? null : payload })
-    }).then(function (r) { return r.json(); });
+    }).then(checkSession).then(function (r) { return r.json(); });
   };
   var seq = 0;
   function poll() {
     fetch("api/poll?since=" + seq, { cache: "no-store", credentials: "same-origin" })
+      .then(checkSession)
       .then(function (r) { return r.ok ? r.json() : null; })
       .then(function (d) {
         if (!d) return;
@@ -104,6 +118,36 @@ class EventBuffer:
             return self._seq, items
 
 
+class ConsoleSessions:
+    """单进程内存会话，重启后全部失效。"""
+
+    def __init__(self):
+        self._expires = {}
+        self._lock = threading.Lock()
+
+    def create(self, previous):
+        token = secrets.token_urlsafe(32)
+        with self._lock:
+            now = monotonic()
+            self._expires.pop(previous, None)
+            self._expires = {k: v for k, v in self._expires.items() if v > now}
+            if len(self._expires) >= 128:
+                self._expires.pop(next(iter(self._expires)))
+            self._expires[token] = now + SESSION_TTL
+        return token
+
+    def valid(self, token):
+        with self._lock:
+            if self._expires.get(token, 0) > monotonic():
+                return True
+            self._expires.pop(token, None)
+            return False
+
+    def revoke(self, token):
+        with self._lock:
+            self._expires.pop(token, None)
+
+
 class ConsoleHandler(BaseHTTPRequestHandler):
     server_version = "DouyinSparkFlowConsole/1.0"
     # 轮询请求复用连接；所有响应都已设置 Content-Length
@@ -114,17 +158,24 @@ class ConsoleHandler(BaseHTTPRequestHandler):
     ops: object
     events: EventBuffer
     call_lock: threading.Lock
+    sessions: ConsoleSessions
 
     def log_message(self, fmt, *args):  # noqa: A003 - stdlib signature
         # 不打印每个请求，避免轮询刷屏
         return
 
     # -- 基础响应 -----------------------------------------------------------
-    def _send(self, code: int, body: bytes, content_type: str) -> None:
+    def _send(self, code: int, body: bytes, content_type: str, *, headers=None) -> None:
         self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         try:
             self.wfile.write(body)
@@ -134,18 +185,68 @@ class ConsoleHandler(BaseHTTPRequestHandler):
     def _json(self, code: int, obj) -> None:
         self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
 
-    def _unauthorized(self) -> None:
-        body = b"authentication required"
-        self.send_response(401)
-        self.send_header("WWW-Authenticate", f'Basic realm="{REALM}", charset="UTF-8"')
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+    def _session_id(self):
+        cookies = SimpleCookie()
+        try:
+            cookies.load(self.headers.get("Cookie", ""))
+        except CookieError:
+            return ""
+        item = cookies.get(SESSION_COOKIE)
+        return item.value if item else ""
+
+    def _cookie(self, token):
+        # 省略 Domain 和 Path，限定到当前主机和控制台所在的目录。
+        secure = (self.headers.get("X-Forwarded-Proto", "").lower() == "https"
+                  or self.headers.get("Origin", "").startswith("https://"))
+        return (f"{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; "
+                f"Max-Age={SESSION_TTL if token else 0}" + ("; Secure" if secure else ""))
+
+    def _login_page(self, code=200, error=""):
+        html = LOGIN_PAGE.read_text(encoding="utf-8").replace("<!--login-error-->", error)
+        self._send(code, html.encode(), "text/html; charset=utf-8", headers={
+            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'",
+        })
+
+    def _same_origin(self):
+        # 新版浏览器提供 Fetch Metadata，旧浏览器和反代部署按外部 Host 校验。
+        if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin"):
+            return False
+        host = self.headers.get("Host", "").lower()
+        origin = self.headers.get("Origin", "").lower()
+        proto = self.headers.get("X-Forwarded-Proto", "").lower()
+        if proto in ("http", "https"):
+            return bool(host) and origin == f"{proto}://{host}"
+        return bool(host) and origin in ("http://" + host, "https://" + host)
+
+    def _login(self):
+        self.close_connection = True
+        if not self._same_origin() or self.headers.get_content_type() != "application/x-www-form-urlencoded":
+            self._json(403, {"error": "仅接受同源登录表单"})
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 16384:
+                raise ValueError
+            form = parse_qs(self.rfile.read(size).decode(), max_num_fields=8, errors="strict")
+            username, = form["username"]
+            password, = form["password"]
+        except (ValueError, KeyError):
+            self._login_page(400, "请填写用户名和密码")
+            return
+        user_ok = hmac.compare_digest(username.encode(), CONSOLE_USER.encode())
+        password_ok = hmac.compare_digest(password.encode(), CONSOLE_TOKEN.encode())
+        if not (CONSOLE_TOKEN and user_ok and password_ok):
+            self._login_page(401, "用户名或密码错误，请重试")
+            return
+        token = self.sessions.create(self._session_id())
+        self._send(303, b"", "text/plain", headers={"Location": "./", "Set-Cookie": self._cookie(token)})
 
     def _authorized(self) -> bool:
+        """兼容显式鉴权的脚本，浏览器不能依赖缓存的 Basic 凭据绕过退出。"""
+        if "Origin" in self.headers or "Sec-Fetch-Site" in self.headers:
+            return False
         header = self.headers.get("Authorization") or ""
-        if not header.startswith("Basic "):
+        if not CONSOLE_TOKEN or not header.startswith("Basic "):
             return False
         try:
             raw = base64.b64decode(header[6:].strip(), validate=True)
@@ -157,8 +258,18 @@ class ConsoleHandler(BaseHTTPRequestHandler):
     def _require_auth(self) -> bool:
         if self._authorized():
             return True
-        self._unauthorized()
-        return False
+        if not self.sessions.valid(self._session_id()):
+            self.close_connection = True
+            self._json(401, {"error": "请登录控制台"})
+            return False
+        # Cookie 会被浏览器自动携带。拒绝跨站提交及伪装成 JSON 的普通表单。
+        if self.command == "POST" and (
+            not self._same_origin() or self.headers.get_content_type() != "application/json"
+        ):
+            self.close_connection = True
+            self._json(403, {"error": "仅接受同源 JSON 请求"})
+            return False
+        return True
 
     def _query(self) -> dict:
         return parse_qs(urlparse(self.path).query)
@@ -178,12 +289,16 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
     # -- GET ---------------------------------------------------------------
     def do_GET(self):  # noqa: N802 - stdlib
+        path = urlparse(self.path).path
+        if path in ("/", "/index.html", "/login"):
+            if self.sessions.valid(self._session_id()):
+                self._serve_index()
+            else:
+                self._login_page()
+            return
         if not self._require_auth():
             return
-        path = urlparse(self.path).path
-        if path in ("/", "/index.html"):
-            self._serve_index()
-        elif path == "/api/poll":
+        if path == "/api/poll":
             since = 0
             try:
                 since = int((self._query().get("since") or ["0"])[0])
@@ -259,9 +374,17 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
     # -- POST --------------------------------------------------------------
     def do_POST(self):  # noqa: N802 - stdlib
+        path = urlparse(self.path).path
+        if path == "/login":
+            self._login()
+            return
         if not self._require_auth():
             return
-        path = urlparse(self.path).path
+        if path == "/logout":
+            self.close_connection = True
+            self.sessions.revoke(self._session_id())
+            self._send(200, b'{"ok":true}', "application/json", headers={"Set-Cookie": self._cookie("")})
+            return
         payload = self._body_json()
         if path == "/api/call":
             method = str((payload or {}).get("method") or "")
@@ -305,6 +428,9 @@ def serve() -> int:
     if not CONSOLE_TOKEN:
         print("[console] CONSOLE_TOKEN 未设置，拒绝启动", flush=True)
         return 2
+    if not LOGIN_PAGE.is_file():
+        print(f"[console] 找不到登录页面：{LOGIN_PAGE}", flush=True)
+        return 2
     if not UI_INDEX.is_file():
         print(f"[console] 找不到前端产物：{UI_INDEX}", flush=True)
         return 2
@@ -321,6 +447,7 @@ def serve() -> int:
 
     ConsoleHandler.bridge = bridge
     ConsoleHandler.ops = ops
+    ConsoleHandler.sessions = ConsoleSessions()
     ConsoleHandler.events = events
     ConsoleHandler.call_lock = threading.Lock()
 

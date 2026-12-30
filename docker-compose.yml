@@ -30,7 +30,7 @@ services:
       CONSOLE_ENABLED: "1"
       CONSOLE_PORT: "8080"
       CONSOLE_USER: "${CONSOLE_USER:-admin}"
-      # 必填：浏览器访问控制台时会弹 Basic Auth（用户名 + 密码）
+      # 必填：控制台网页登录密码，用户名见上方 CONSOLE_USER
       CONSOLE_TOKEN: "${CONSOLE_TOKEN:?请设置 CONSOLE_TOKEN（控制台密码）}"
     ports:
       # web 控制台：http://<宿主机>:8080

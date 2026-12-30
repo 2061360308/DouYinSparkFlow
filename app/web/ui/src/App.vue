@@ -27,6 +27,10 @@
         </button>
         <span class="page-title">{{ currentTitle }}</span>
         <span class="save-status" role="status">{{ saveStatus }}</span>
+        <button v-if="IS_WEB" class="logout-btn" type="button"
+                :disabled="loggingOut || saving" @click="logout">
+          <LogOut :size="14" />退出登录
+        </button>
       </el-header>
 
       <el-main class="app-main">
@@ -92,6 +96,7 @@ import {
   BookOpen,
   CalendarDays,
   GlobeCode,
+  LogOut,
   MessageSquareShare,
   MessageSquareText,
   MessagesSquare,
@@ -193,6 +198,26 @@ const headerBtnTitle = computed(() => {
   if (isNarrow.value) return '打开菜单'
   return asideCollapsed.value ? '展开侧边栏' : '收起侧边栏'
 })
+
+const loggingOut = ref(false)
+
+async function logout() {
+  if (dirty.value && !window.confirm('还有未保存的修改，确定退出登录吗？')) return
+  loggingOut.value = true
+  try {
+    const response = await fetch('./logout', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    })
+    if (!response.ok && response.status !== 401) throw new Error()
+    window.location.replace('./login')
+  } catch {
+    ElMessage.error('退出登录失败，请重试')
+    loggingOut.value = false
+  }
+}
 
 const saveStatus = computed(() => {
   if (saving.value) return '保存中…'
@@ -476,6 +501,21 @@ html, body, #app {
 
 .app { height: 100%; }
 .save-status { margin-left: auto; font-size: 12px; color: var(--vg-fg-3); }
+
+.logout-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 8px;
+  border: none;
+  border-radius: var(--vg-radius-sm);
+  background: transparent;
+  color: var(--vg-fg-2);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.logout-btn:hover { background: var(--vg-bg-hover); color: var(--vg-fg); }
+.logout-btn:disabled { opacity: .5; cursor: default; }
 
 /* ── 侧边栏（el-aside）：浅色 + shadow-as-border ── */
 .app-aside {

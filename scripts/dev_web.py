@@ -70,9 +70,8 @@ def main() -> int:
         shutil.copyfile(ROOT / ".env", dev_env)
 
     port = env["CONSOLE_PORT"]
-    token = env["CONSOLE_TOKEN"]
     print("[dev-web] 控制台地址: http://127.0.0.1:%s" % port)
-    print("[dev-web] Basic Auth: 用户名 %s / 密码 %s" % (env["CONSOLE_USER"], token))
+    print("[dev-web] 网页登录用户名 %s，密码取自 CONSOLE_TOKEN（本地开发默认 dev）" % env["CONSOLE_USER"])
     print("[dev-web] 数据目录: %s" % env["APP_DATA_DIR"])
     print("[dev-web] 配置文件: %s" % env["CONSOLE_ENV_FILE"])
     print("[dev-web] 本地没有 cron；执行时间仅用于界面/配置调试。")

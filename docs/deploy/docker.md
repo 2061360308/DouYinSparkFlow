@@ -43,12 +43,14 @@ Gost官方镜像为；`gogost/gost:3.3.0`
 容器会同时启动一个 HTTP 控制台（与 cron 常驻），复用桌面 app 的界面：
 
 - 访问：`http://<宿主机>:8080`（可用 `CONSOLE_PORT` 修改）
-- 登录：浏览器会弹 Basic Auth，用户名 `CONSOLE_USER`（默认 `admin`），密码 `CONSOLE_TOKEN`（必填）
+- 登录：使用网页表单，用户名为 `CONSOLE_USER`（默认 `admin`），密码为 `CONSOLE_TOKEN`（必填）。升级后可沿用原有配置。
+- 自动填充：在 Bitwarden 中保存控制台的实际访问地址、用户名和密码，打开该地址后选择对应的登录项。
+- 会话：登录后 12 小时到期，重启控制台也会使会话失效。点击右上角「退出登录」可立即注销当前会话，不影响后台定时任务。脚本仍可向 API 显式发送 Basic 凭据。
 - 功能：配置修改、账号登录（headless 截图 + 鼠标/键盘转发）、拉取会话、日志查看、AI 陪聊、手动/定时任务
 - 数据持久化：`profiles/`、`profiles.json`、`local.json`、`logs/` 都在 `APP_DATA_DIR=/app/data`，对应 `./config/data`
 - 修改 `.env` / 执行时间后保存，会自动重新生成容器 cron
 
-> 控制台能看到账号 Cookie 和任务控制权，务必设置足够强的 `CONSOLE_TOKEN`，不要裸暴露公网；建议放在 HTTPS 反代之后。
+> 控制台能看到账号 Cookie 和任务控制权，务必设置足够强的 `CONSOLE_TOKEN`，不要裸暴露公网；建议放在 HTTPS 反代之后。反向代理需保留外部 Host（含非默认端口）和 Origin，并设置 `X-Forwarded-Proto: https`。若代理额外启用了 Basic 认证，浏览器仍会弹出代理的登录框。
 
 ## 3. 准备配置目录
 
