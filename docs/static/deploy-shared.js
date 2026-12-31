@@ -11,7 +11,7 @@
   var versionCallbacks = [];
   /* 规范发布 tag：只有 release-v<数字> 参与版本判断，旧 v* 一律忽略 */
   var RELEASE_TAG_RE = /^release-v(\d+(?:\.\d+)*)$/;
-  /* 解析出的三件发行物；null=尚未解析（回退到内置版本拼 URL） */
+  /* 解析出的各平台发行物；null=尚未解析（回退到内置版本拼 URL） */
   var releasePackages = null;
 
   /* 加速节点：格式为 https://<节点>/<原始链接>（与 github.akams.cn 一致） */
@@ -157,6 +157,13 @@
     if (!releases.length) return null;
 
     var patterns = [
+      { os: 'macos', arch: 'docker', re: /^DouyinSparkFlow-macos-docker\.zip$/ },
+      { os: 'macos', arch: 'arm64', re: /^DouyinSparkFlow-macos-arm64\.dmg$/ },
+      { os: 'macos', arch: 'amd64', re: /^DouyinSparkFlow-macos-x64\.dmg$/ },
+      { os: 'macos', arch: 'arm64', re: /^DouyinSparkFlow-macos-arm64\.pkg$/ },
+      { os: 'macos', arch: 'amd64', re: /^DouyinSparkFlow-macos-x64\.pkg$/ },
+      { os: 'macos', arch: 'arm64', re: /^DouyinSparkFlow-macos-arm64\.zip$/ },
+      { os: 'macos', arch: 'amd64', re: /^DouyinSparkFlow-macos-x64\.zip$/ },
       { os: 'windows', arch: 'amd64', re: /^DouyinSparkFlow-win-x64\.zip$/ },
       { os: 'linux', arch: 'amd64', re: /^DouyinSparkFlow_(.+)_amd64\.deb$/ },
       { os: 'linux', arch: 'arm64', re: /^DouyinSparkFlow_(.+)_arm64\.deb$/ }
@@ -599,6 +606,8 @@
     else if (/Android/i.test(ua)) os = 'android';
     else if (/Linux|X11/i.test(ua)) os = 'linux';
     var arch = /aarch64|arm64|armv8/i.test(ua) ? 'arm64' : 'amd64';
+    // Apple Silicon 浏览器也可能报告 Intel，避免错误推荐。
+    if (os === 'macos' && arch !== 'arm64') arch = 'unknown';
     return { os: os, arch: arch };
   }
 
@@ -622,7 +631,11 @@
   function withBadges(list) {
     var cur = detectSystem();
     return list.map(function (p) {
-      return { name: p.name, url: p.url, badge: isCurrentPackage(p, cur) ? '当前系统' : '' };
+      var badge = isCurrentPackage(p, cur) ? '当前系统' : '';
+      if (p.os === 'macos') {
+        badge = { arm64: 'Apple 芯片', amd64: 'Intel Mac', docker: 'Docker 双架构' }[p.arch];
+      }
+      return { name: p.name, url: p.url, badge: badge };
     });
   }
 
@@ -633,8 +646,13 @@
   function packagesForScenario(scenario) {
     var list = basePackageList();
     var filtered;
-    if (!scenario || scenario.mode === 'config' || scenario.os === 'macos') {
-      filtered = list;
+    if (scenario && scenario.os === 'macos') {
+      var docker = scenario.mode === 'config' || scenario.mode === 'docker';
+      filtered = list.filter(function (p) {
+        return p.os === 'macos' && (p.arch === 'docker') === docker;
+      });
+    } else if (!scenario || scenario.mode === 'config') {
+      filtered = list.filter(function (p) { return p.arch !== 'docker'; });
     } else if (scenario.os === 'windows') {
       filtered = list.filter(function (p) { return p.os === 'windows'; });
     } else if (scenario.os === 'linux') {

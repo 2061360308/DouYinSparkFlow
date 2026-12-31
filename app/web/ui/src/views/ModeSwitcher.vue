@@ -60,16 +60,19 @@ const applying = ref(false)
 const showTunnel = ref(false)
 const tunnelProxy = ref({ enabled: true })
 
-const modes = [
+const mac = computed(() => props.schedule?.backend === 'macos-launchd')
+const modes = computed(() => [
   { id: 'scheduled', label: '常驻定时', desc: '本机每天定点执行' },
-  { id: 'boot', label: '开机执行', desc: '本机开机后检测执行' },
+  mac.value
+    ? { id: 'boot', label: '登录补跑', desc: '登录 Mac 后检查今日任务，已成功则跳过' }
+    : { id: 'boot', label: '开机执行', desc: '本机开机后检测执行' },
   { id: 'config', label: '生成配置', desc: '只编辑配置供其他设备使用' },
-]
+])
 
 const current = computed(() => props.schedule?.mode || '')
 const currentIcon = computed(() => current.value || 'scheduled')
 const currentLabel = computed(() => {
-  const found = modes.find((m) => m.id === current.value)
+  const found = modes.value.find((m) => m.id === current.value)
   return found ? found.label : '未设置'
 })
 
@@ -105,7 +108,7 @@ async function applyMode(mode, proxy) {
   applying.value = true
   try {
     const res = await py('schedule_set_mode', proxy ? { mode, proxy } : { mode })
-    const label = modes.find((m) => m.id === mode)?.label || mode
+    const label = modes.value.find((m) => m.id === mode)?.label || mode
     ElMessage({ type: 'success', message: `已切换到「${label}」` })
     emit('changed', res.schedule)
     return true

@@ -31,7 +31,7 @@ from pathlib import Path
 from time import monotonic
 from urllib.parse import parse_qs, urlparse
 
-from app.paths import APP_DIR
+from app.paths import APP_DIR, FROZEN, resource_dir
 from app.web.bridge import Bridge
 from app.web.service import make_bridge
 from core.emoji import find_default, find_dynamic
@@ -44,6 +44,9 @@ LOGIN_PAGE = Path(__file__).with_name("login.html")
 SESSION_COOKIE = "spark_console_session"
 SESSION_TTL = 12 * 60 * 60
 UI_INDEX = Path(__file__).resolve().parent / "dist" / "index.html"
+if FROZEN and (resource_dir() / "web-console" / "index.html").is_file():
+    LOGIN_PAGE = resource_dir() / "web-console" / "login.html"
+    UI_INDEX = resource_dir() / "web-console" / "index.html"
 
 _BRIDGE_SHIM = r"""
 <script>

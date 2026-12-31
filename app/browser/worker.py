@@ -137,7 +137,7 @@ def environment_hint() -> str:
     if BROWSER_MISSING:
         lines.append(f"未找到自带浏览器：{BROWSER_BINARY}")
     if lines:
-        lines.append("请确认本目录完整（含 cloakbrowser-windows-x64），且已安装依赖。")
+        lines.append(f"请确认本目录完整（含 {paths.BROWSER_DIR_NAME}），且已安装依赖。")
     return "\n".join(lines)
 
 

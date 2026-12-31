@@ -1,0 +1,105 @@
+name: Build and verify Mac packages
+on:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: macOS ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: ${{ matrix.arch }}
+      - name: Prepare Intel build tools
+        if: matrix.arch == 'x64'
+        run: |
+          if ! brew list --versions openssl@3 >/dev/null; then brew install openssl@3; fi
+          if ! command -v cargo >/dev/null; then brew install rust; fi
+      - run: bash tools/packaging/macos/install-deps.sh pytest
+      - run: python -m pytest -q tests/test_macos.py tests/test_scheduler.py tests/test_release_tag.py
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: bash tools/packaging/macos/build.sh
+        env:
+          SPARK_VERSION: ${{ inputs.version }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: dist/DouyinSparkFlow-macos-${{ matrix.arch }}.*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  docker-kit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install pytest
+      - run: python -m pytest -q tests/test_macos_delivery.py
+      - run: python tools/packaging/macos/docker_zip.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-docker
+          path: dist/DouyinSparkFlow-macos-docker.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  docker-smoke:
+    needs: docker-kit
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            platform: linux/amd64
+          - runner: ubuntu-24.04-arm
+            platform: linux/arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      SPARK_PLATFORM: ${{ matrix.platform }}
+      COMPOSE_FILE: compose.macos.yml
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-docker
+      - name: 启动解压后的 Docker 套件并验证登录页和鉴权
+        run: |
+          set -euo pipefail
+          unzip -q DouyinSparkFlow-macos-docker.zip
+          cd DouyinSparkFlow-Docker
+          test -x docker-macos.command
+          export SPARK_HOME="$RUNNER_TEMP/mac test"
+          mkdir -p "$SPARK_HOME/config" "$SPARK_HOME/data"
+          echo 'TZ=Asia/Shanghai' > "$SPARK_HOME/config/.env"
+          export SPARK_CONSOLE_TOKEN="$(openssl rand -hex 24)"
+          export SPARK_GOST_TOKEN="$(openssl rand -hex 24)"
+          trap 'docker compose --profile tunnel down' EXIT
+          docker compose --profile tunnel up -d --build --wait --wait-timeout 120
+          curl -fsS http://127.0.0.1:18080/login -o /dev/null
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/poll)" = 401
+          curl -fsS -u "admin:$SPARK_CONSOLE_TOKEN" http://127.0.0.1:18080/api/poll -o /dev/null
+          docker compose exec -T douyin-spark-flow test -s /etc/cron.d/douyin-spark-flow
+          docker compose --profile tunnel ps --status running --services | grep -Fx gost

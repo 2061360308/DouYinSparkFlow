@@ -13,7 +13,11 @@ from utils.config import DEBUG, get_config
 # 本地没设时回落到仓库自带的 chrome/ 目录。用 setdefault 是为了不覆盖 Docker 的值。
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _LOCAL_CHROME = _REPO_ROOT / "chrome" / ("chrome.exe" if os.name == "nt" else "chrome")
-if "CLOAKBROWSER_BINARY_PATH" not in os.environ and _LOCAL_CHROME.exists():
+if sys.platform == "darwin":
+    from app.paths import browser_binary
+
+    _LOCAL_CHROME = browser_binary()
+if "CLOAKBROWSER_BINARY_PATH" not in os.environ and _LOCAL_CHROME.is_file():
     os.environ["CLOAKBROWSER_BINARY_PATH"] = str(_LOCAL_CHROME)
 os.environ.setdefault("CLOAKBROWSER_AUTO_UPDATE", "false")
 

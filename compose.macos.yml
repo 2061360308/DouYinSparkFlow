@@ -1,0 +1,47 @@
+# Docker Desktop 在 Mac 上运行 Linux 容器。由 docker-macos.command 选择原生架构。
+name: douyinsparkflow-macos
+services:
+  douyin-spark-flow:
+    image: douyinsparkflow-macos:local
+    platform: ${SPARK_PLATFORM:?请用 docker-macos.command 启动}
+    build:
+      context: .
+      args:
+        IMAGE_VERSION: ${SPARK_VERSION:-local}
+        ENABLE_WINDOWS_FONTS: "false"
+    restart: unless-stopped
+    shm_size: 1gb
+    environment:
+      LAUNCH_MODE: cron
+      GITHUB_ACTIONS: "true"
+      APP_DATA_DIR: /app/data
+      CONSOLE_ENV_FILE: /app/config/.env
+      CONSOLE_ENABLED: "1"
+      CONSOLE_PORT: "8080"
+      CONSOLE_USER: ${SPARK_CONSOLE_USER:-admin}
+      CONSOLE_TOKEN: ${SPARK_CONSOLE_TOKEN:?请设置控制台密码}
+    ports:
+      - "127.0.0.1:${SPARK_CONSOLE_PORT:-18080}:8080"
+    volumes:
+      - type: bind
+        source: ${SPARK_HOME:?请设置数据目录}/config
+        target: /app/config
+      - type: bind
+        source: ${SPARK_HOME}/data
+        target: /app/data
+    healthcheck:
+      test: ["CMD", "curl", "--noproxy", "*", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8080/login"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+      start_period: 15s
+
+  # Web 控制台可以直接登录，只有从桌面端借用容器出口时需要启用代理。
+  gost:
+    profiles: ["tunnel"]
+    image: gogost/gost:3.3.0@sha256:f7a958c451928fbe1b99046d25bd0c9bf42019d4c60a82200f50dc8e617b7580
+    platform: ${SPARK_PLATFORM}
+    restart: unless-stopped
+    command: ["-L", "http+ws://spark:${SPARK_GOST_TOKEN:?请设置隧道密码}@:9000?path=/ws"]
+    ports:
+      - "127.0.0.1:${SPARK_GOST_PORT:-19000}:9000"

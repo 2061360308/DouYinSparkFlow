@@ -38,6 +38,13 @@ def _load_env() -> None:
         load_dotenv(paths.ENV_FILE)
 
 
+if sys.platform == "darwin" and getattr(sys, "frozen", False):
+    from app import paths
+
+    paths.APP_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.environ["APP_DATA_DIR"] = str(paths.APP_DIR.absolute())
+    os.chdir(paths.APP_DIR)
+
 _load_env()
 
 # Windows 的 C 运行时读不懂 IANA 时区名（如 Asia/Shanghai），.env 里的 TZ 会把

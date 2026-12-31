@@ -39,6 +39,7 @@
         }
       } catch (e) { /* ignore */ }
     }
+    if (s.os === 'macos' && s.mode === 'config') s.mode = 'docker';
     return s;
   }
 
@@ -130,6 +131,15 @@
   }
 
   function buildHtml(md, scenario) {
+    if (scenario.os === 'macos' && scenario.mode === 'docker') {
+      return '<section class="qs-section"><h2>在 Mac 上启动 Docker 控制台</h2>' +
+        '<div class="dp-widget" data-widget="download"></div>' +
+        '<ol><li>安装并启动 <a href="https://docs.docker.com/desktop/setup/install/mac-install/">Docker Desktop</a>。</li>' +
+        '<li>解压 Docker 套件，在解压目录运行 <code>bash docker-macos.command</code>。首次构建需要联网。</li>' +
+        '<li>用 Finder 所示 docker.env 里的账号密码登录本机控制台，添加账号并设置定时任务。</li></ol>' +
+        '<p>默认地址为 http://127.0.0.1:18080。停止服务用 <code>bash docker-macos.command stop</code>，保留配置和日志。</p>' +
+        '<p>请勿让桌面版和 Docker 同时执行同一账号的任务。Mac 睡眠或 Docker 停止期间无法按时执行。</p></section>';
+    }
     var sections = parseSections(md);
     var out = [];
     sections.forEach(function (sec) {
@@ -156,7 +166,8 @@
     var osLabel = { windows: 'Windows', linux: 'Linux', macos: 'macOS' }[scenario.os] || scenario.os;
     var modeLabel = {
       scheduled: '常驻定时模式',
-      boot: '开机执行模式',
+      boot: scenario.os === 'macos' ? '登录补跑' : '开机执行模式',
+      docker: 'Docker Desktop',
       config: '生成配置（Docker）'
     }[scenario.mode] || scenario.mode;
     return (
@@ -174,6 +185,18 @@
           targets: DP.packagesForScenario(scenario),
           accel: qsState.accel
         });
+        if (scenario.os === 'macos' && scenario.mode === 'docker') {
+          if (!DP.packagesForScenario(scenario).length) {
+            el.textContent = '暂未获取到 Docker 套件，请使用包含 docker-macos.command 的项目源码。';
+          }
+        } else if (scenario.os === 'macos') {
+          var note = document.createElement('p');
+          note.textContent = '在「关于本机」查看芯片。Apple 芯片选 arm64，Intel 选 x64。DMG 和 ZIP 请将应用拖入「应用程序」，PKG 则按安装器提示操作。任选一种即可。定时任务需要登录桌面，登录补跑在下次登录生效。';
+          if (!DP.packagesForScenario(scenario).some(function (p) { return /-macos-/.test(p.name); })) {
+            note.textContent += ' 暂未获取到 Mac 发布包，可在源码根目录运行 bash build-macos.command 本地构建。';
+          }
+          el.appendChild(note);
+        }
         hasDownload = true;
       } else if (name === 'deb-install') {
         el.innerHTML = DP.buildDebInstall();

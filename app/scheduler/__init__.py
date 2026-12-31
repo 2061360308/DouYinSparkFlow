@@ -2,7 +2,7 @@
 
 把「跑一轮任务」注册成操作系统的计划任务，支持三种模式：
 
-    常驻定时 (scheduled)  每天固定时间执行（Windows schtasks DAILY / Linux cron）
+    常驻定时 (scheduled)  每天固定时间执行（Windows schtasks DAILY / Linux cron / macOS launchd）
     开机执行 (boot)       开机或登录时检查，当天没成功跑过就补跑
     生成配置 (config)     不注册任务，只产 .env 供别处（Docker 等）使用
 

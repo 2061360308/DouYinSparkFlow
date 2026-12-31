@@ -100,7 +100,7 @@ def run() -> int:
             # user namespace，Chromium 自带的沙箱起不来（No usable sandbox），
             # 只能 --no-sandbox。cloakbrowser 的隐身二进制本身也默认 --no-sandbox
             # （任务路径就是），这里保持一致。Windows 上该开关无影响。
-            chromium_sandbox=False,
+            chromium_sandbox=sys.platform == "darwin",
             ignore_default_args=["--enable-automation"],
         )
 

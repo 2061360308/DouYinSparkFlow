@@ -9,6 +9,7 @@ from __future__ import annotations
 import ctypes
 import json
 import time
+import sys
 from pathlib import Path
 
 from app import jsonstore, paths
@@ -42,6 +43,8 @@ def save_window_state(state: dict) -> None:
 # ---------------------------------------------------------------------------
 def _default_position(width: int, height: int) -> list:
     """默认居中；屏幕不够就贴左上角。"""
+    if sys.platform == "darwin":
+        return []  # 首次启动让系统根据当前屏幕安排窗口
     try:
         import ctypes.wintypes
 

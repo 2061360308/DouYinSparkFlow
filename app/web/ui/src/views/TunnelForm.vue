@@ -23,7 +23,7 @@
       </div>
       <div class="field">
         <label class="label">gost 程序路径</label>
-        <input v-model="proxy.gost_path" class="input" placeholder="留空自动找程序目录下的 gost.exe" @input="emitChange">
+        <input v-model="proxy.gost_path" class="input" placeholder="留空自动查找内置 gost 或填写完整路径" @input="emitChange">
       </div>
     </div>
   </div>
