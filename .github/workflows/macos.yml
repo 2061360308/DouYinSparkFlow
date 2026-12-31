@@ -1,6 +1,18 @@
 name: Build and verify Mac packages
 on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/macos.yml'
+      - 'tools/packaging/macos/**'
+      - '*-macos.command'
+      - 'compose.macos.yml'
   workflow_dispatch:
+    inputs:
+      publish:
+        type: boolean
+        description: '从 main 仅发布 macOS 安装包及配套 Docker 套件'
+        default: false
   workflow_call:
     inputs:
       version:
@@ -103,3 +115,35 @@ jobs:
           curl -fsS -u "admin:$SPARK_CONSOLE_TOKEN" http://127.0.0.1:18080/api/poll -o /dev/null
           docker compose exec -T douyin-spark-flow test -s /etc/cron.d/douyin-spark-flow
           docker compose --profile tunnel ps --status running --services | grep -Fx gost
+
+  publish-mac-only:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish
+    needs: [native, docker-smoke]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: macos-*
+          path: dist
+          merge-multiple: true
+      - name: Publish verified Mac packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(tr -d '[:space:]' < tools/packaging/macos/VERSION)
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="macos-v$version"
+          cd dist
+          for arch in arm64 x64; do
+            sha256sum -c "DouyinSparkFlow-macos-$arch.sha256"
+          done
+          test -s DouyinSparkFlow-macos-docker.zip
+          sha256sum DouyinSparkFlow-macos-docker.zip > DouyinSparkFlow-macos-docker.sha256
+          gh release create "$tag" --target "$GITHUB_SHA" --draft --title "DouYinSparkFlow $version for macOS" \
+            --notes 'Apple 芯片选择 arm64，Intel Mac 选择 x64。DMG、PKG 和 ZIP 任选一种。应用使用本地临时签名，未进行 Apple Developer ID 签名或公证，macOS 可能阻止安装。安装前请核对 SHA-256 校验文件。Docker Desktop 用户可下载 docker.zip，解压后运行 bash docker-macos.command。请勿在桌面版与 Docker 同时安排同一账号的定时任务。' \
+            DouyinSparkFlow-macos-*
+          gh release edit "$tag" --draft=false --latest=false

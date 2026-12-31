@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../../.."
 [[ $(uname -s) == Darwin ]] || { echo "请在 macOS 上构建" >&2; exit 1; }
 name=DouyinSparkFlow
-version=${SPARK_VERSION:-$(tr -d '[:space:]' < VERSION)}
+version=${SPARK_VERSION:-$(tr -d '[:space:]' < tools/packaging/macos/VERSION)}
 [[ $version =~ ^[0-9]+(\.[0-9]+){1,2}$ ]] || { echo "无效版本号 $version" >&2; exit 1; }
 case "$(uname -m)" in
   arm64)

@@ -9,8 +9,8 @@
   var versionSettled = false;
   var versionIsFallback = false;
   var versionCallbacks = [];
-  /* 规范发布 tag：只有 release-v<数字> 参与版本判断，旧 v* 一律忽略 */
-  var RELEASE_TAG_RE = /^release-v(\d+(?:\.\d+)*)$/;
+  /* 分平台识别全平台与 Mac 独立发布，忽略旧式 v* */
+  var RELEASE_TAG_RE = /^(?:release|macos)-v(\d+(?:\.\d+)*)$/;
   /* 解析出的各平台发行物；null=尚未解析（回退到内置版本拼 URL） */
   var releasePackages = null;
 
@@ -156,6 +156,7 @@
     });
     if (!releases.length) return null;
 
+    var general = releases.find(function (r) { return /^release-v/.test(r.tag_name); });
     var patterns = [
       { os: 'macos', arch: 'docker', re: /^DouyinSparkFlow-macos-docker\.zip$/ },
       { os: 'macos', arch: 'arm64', re: /^DouyinSparkFlow-macos-arm64\.dmg$/ },
@@ -173,6 +174,7 @@
     patterns.forEach(function (p) {
       for (var i = 0; i < releases.length; i++) {
         var rel = releases[i];
+        if (p.os !== 'macos' && /^macos-v/.test(rel.tag_name)) continue;
         var assets = rel.assets || [];
         var asset = null;
         for (var j = 0; j < assets.length; j++) {
@@ -189,7 +191,7 @@
       }
     });
 
-    return { version: releases[0].tag_name, packages: packages };
+    return { version: (general || releases[0]).tag_name, packages: packages };
   }
 
   function fetchLatestVersion() {
@@ -635,6 +637,8 @@
       if (p.os === 'macos') {
         badge = { arm64: 'Apple 芯片', amd64: 'Intel Mac', docker: 'Docker 双架构' }[p.arch];
       }
+      var macVersion = p.url.match(/\/(macos-v[0-9.]+)\//);
+      if (macVersion) badge += ' · ' + macVersion[1];
       return { name: p.name, url: p.url, badge: badge };
     });
   }
