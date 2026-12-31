@@ -47,6 +47,9 @@ class Backend:
         """返回 (是否可用, 不可用原因)。"""
         return True, ""
 
+    def validate_install(self, *, name, mode, run_time, launcher):
+        """在移除已有任务之前检查新任务。默认无额外约束。"""
+
     def install(self, *, name: str, mode: str, run_time: str, launcher) -> None:
         """注册任务。mode 为 'scheduled'（每天定点）或 'boot'（开机/登录）。"""
         raise NotImplementedError
@@ -177,23 +180,29 @@ class MacOSBackend(Backend):
         result = self._run(["/bin/launchctl", "print", self.domain + "/" + label])
         return result.returncode == 0
 
-    def install(self, *, name, mode, run_time, launcher):
-        label, path = self._job(name)
+    def validate_install(self, *, name, mode, run_time, launcher):
+        self._job(name)
         if "/AppTranslocation/" in launcher.exe or launcher.exe.startswith("/Volumes/"):
             raise RuntimeError("请先将应用移到「应用程序」再注册定时任务")
+        if mode == "scheduled":
+            hour, minute = map(int, run_time.split(":"))
+            if not (0 <= hour < 24 and 0 <= minute < 60):
+                raise ValueError("定时时间必须在 00:00 至 23:59 之间")
+        elif mode != "boot":
+            raise ValueError(f"macOS 不支持的调度模式：{mode}")
+
+    def install(self, *, name, mode, run_time, launcher):
+        self.validate_install(name=name, mode=mode, run_time=run_time, launcher=launcher)
+        label, path = self._job(name)
         args = launcher.scheduler_argv("run-if-due")
         job = {"Label": label, "ProgramArguments": args,
                "WorkingDirectory": str(launcher.root.absolute())}
         if mode == "scheduled":
             hour, minute = map(int, run_time.split(":"))
-            if not (0 <= hour < 24 and 0 <= minute < 60):
-                raise ValueError("定时时间必须在 00:00 至 23:59 之间")
             job["StartCalendarInterval"] = {"Hour": hour, "Minute": minute}
             args.append("--force")
-        elif mode == "boot":
-            job["RunAtLoad"] = True
         else:
-            raise ValueError(f"macOS 不支持的调度模式：{mode}")
+            job["RunAtLoad"] = True
         core.ensure_dirs()
         env = {"APP_DATA_DIR": str(paths.APP_DIR.absolute())}
         if os.getenv("CLOAKBROWSER_BINARY_PATH"):

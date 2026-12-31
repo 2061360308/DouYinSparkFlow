@@ -16,6 +16,7 @@ os.environ.setdefault("APP_SCHEDULE_AUTOREGISTER", "0")
 
 from app import paths
 from app.web.bridge import Bridge
+from app.web.host import _bind_ui
 from app.web.service import Service
 
 _DIST = paths.app_dir() / "web" / "dist" / "index.html"
@@ -57,7 +58,7 @@ class WebHostIntegrationTests(unittest.TestCase):
                     # 若将来有人把 --enable-automation 加回去，这个断言会先暴露。
                     self.assertFalse(page.evaluate("() => navigator.webdriver"))
                     # 桥在页面加载之后暴露（与 host.py 顺序一致）
-                    context.expose_function("$py", bridge.call)
+                    _bind_ui(page, bridge, _DIST.as_uri())
                     result = page.evaluate("window.$py('ping', null)")
                     self.assertEqual(result["pong"], True)
                     config = page.evaluate("window.$py('get_config', null)")

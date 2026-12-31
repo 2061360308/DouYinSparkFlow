@@ -10,6 +10,9 @@ on:
       - '.github/workflows/macos.yml'
       - '.github/workflows/macos-build.yml'
       - 'tools/packaging/macos/**'
+      - 'app/scheduler/**'
+      - 'app/web/host.py'
+      - 'tests/test_macos*.py'
       - '*-macos.command'
       - 'compose.macos.yml'
   workflow_dispatch:

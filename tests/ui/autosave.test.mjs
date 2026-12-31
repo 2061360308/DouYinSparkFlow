@@ -23,6 +23,7 @@ function app(py) {
     onMounted() {}, onUnmounted() {}, ElMessage: notice => notices.push(notice),
     setTimeout: callback => { timers.set(++id, callback); return id },
     clearTimeout: key => timers.delete(key),
+    IS_WEB: false, MessageSquareText: {}, LogOut: {},
     BookOpen: {}, CalendarDays: {}, GlobeCode: {}, MessageSquareShare: {},
     MessagesSquare: {}, PanelLeft: {}, Play: {}, Sparkles: {}, Users: {},
   }

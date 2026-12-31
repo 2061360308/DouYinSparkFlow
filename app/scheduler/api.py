@@ -29,7 +29,7 @@ def _task_name(name: str | None = None) -> str:
     return (name or state.load_install().get("name") or core.DEFAULT_NAME).strip()
 
 
-def _normalize_time(value: str | None) -> str:
+def normalize_time(value: str | None) -> str:
     """统一成 HH:MM。主程序传来的可能是 HH:MM:SS，秒忽略。"""
     parts = str(value or "").split(":")
     if len(parts) >= 2:
@@ -120,16 +120,25 @@ def set_mode(
         raise RuntimeError(f"无法注册系统任务：{why}")
 
     previous = state.load_install()
-    run_time = _normalize_time(run_time)
+    run_time = normalize_time(run_time)
 
-    # 卸载旧任务 + 清掉旧包装脚本
-    _remove_registration(backend, name)
+    old_mode = previous.get("mode")
+    previous_name = (previous.get("name") or name) if old_mode in (MODE_SCHEDULED, MODE_BOOT) else name
+    restore = False
+    if mode in (MODE_SCHEDULED, MODE_BOOT):
+        backend.validate_install(name=name, mode=mode, run_time=run_time, launcher=launcher)
+        if old_mode in (MODE_SCHEDULED, MODE_BOOT):
+            # 取消注册会保留模式，回滚时不能因此复活已取消的任务。
+            restore = backend.status(name=previous_name, mode=old_mode).get("installed", False)
+
+    _remove_registration(backend, previous_name)
 
     if mode in (MODE_SCHEDULED, MODE_BOOT):
         try:
             backend.install(name=name, mode=mode, run_time=run_time, launcher=launcher)
         except Exception:
-            _restore(previous, launcher, backend, name)
+            if restore:
+                _restore(previous, launcher, backend, previous_name)
             raise
     # MODE_CONFIG：不注册
 
@@ -184,7 +193,8 @@ def ensure_default_mode() -> dict:
     """
     if os.getenv("APP_SCHEDULE_AUTOREGISTER", "1").strip() == "0":
         return get_status()
-    if state.load_install().get("mode"):
+    # uninstall 明确保存了空模式，不能把用户主动卸载当作首次启动。
+    if "mode" in state.load_install():
         return get_status()
     try:
         return set_mode(MODE_SCHEDULED, run_time=core.resolve_run_time())

@@ -24,6 +24,23 @@ from app.web.service import Service
 
 
 class BridgeTests(unittest.TestCase):
+    def test_desktop_binding_requires_original_main_frame(self):
+        from app.web.host import _bind_ui
+
+        url = "file:///Applications/Test.app/index.html"
+        page = mock.Mock(url=url)
+        bridge = mock.Mock()
+        trusted = _bind_ui(page, bridge, url)
+        dispatch = page.expose_binding.call_args.args[1]
+        self.assertIn("error", dispatch({"frame": mock.Mock()}, "ping"))
+        page.url = "https://example.invalid/"
+        self.assertFalse(trusted())
+        self.assertIn("error", dispatch({"frame": page.main_frame}, "ping"))
+        bridge.call.assert_not_called()
+        page.url = url + "#summary"
+        dispatch({"frame": page.main_frame}, "ping")
+        bridge.call.assert_called_once_with("ping", None)
+
     def test_call_dispatches_to_registered_handler(self):
         bridge = Bridge()
         bridge.register_all(add=lambda p: {"sum": p["a"] + p["b"]})

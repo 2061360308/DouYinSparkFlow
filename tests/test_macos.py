@@ -1,13 +1,14 @@
 """macOS case coverage without changing real user LaunchAgents."""
 import importlib.util
 import plistlib
+from pathlib import Path
 from subprocess import CompletedProcess
 from unittest.mock import Mock
 
 import pytest
 
 from app import paths
-from app.scheduler import backends, core
+from app.scheduler import api, backends, core, state
 
 
 @pytest.mark.parametrize("machine,arch", [("arm64", "arm64"), ("x86_64", "x64")])
@@ -88,3 +89,100 @@ def test_failed_registration_and_invalid_inputs(agent, tmp_path):
     with pytest.raises(ValueError):
         agent.uninstall(name="../Test")
     assert not list(tmp_path.iterdir())
+
+
+@pytest.fixture
+def mac_scheduler(agent, tmp_path, monkeypatch):
+    """Use the real plist writer, but never talk to the machine's launchd."""
+    for key, dest in {"SCHEDULER_DIR": "scheduler", "SCHEDULER_INSTALL": "install.json",
+                      "SCHEDULER_HISTORY": "history.json", "ENV_FILE": ".env"}.items():
+        monkeypatch.setattr(paths, key, tmp_path / dest)
+    monkeypatch.setattr(agent, "available", lambda: (True, ""))
+    monkeypatch.setattr(api, "get_backend", lambda: agent)
+    monkeypatch.setattr(core.Launcher, "detect", lambda: core.Launcher(
+        "/Applications/测试.app/Contents/MacOS/Test", True, tmp_path))
+    monkeypatch.setenv("APP_SCHEDULE_AUTOREGISTER", "1")
+    loaded = set()
+
+    def launchctl(argv):
+        if argv[1] == "bootstrap":
+            job = plistlib.loads(Path(argv[-1]).read_bytes())
+            loaded.add(job["Label"])
+        if argv[1] == "bootout":
+            loaded.discard(argv[-1].split("/")[-1])
+        missing = argv[1] == "print" and argv[-1].split("/")[-1] not in loaded
+        return CompletedProcess(argv, int(missing), "", "")
+
+    agent._run.side_effect = launchctl
+    return agent
+
+
+def test_saving_does_not_revive_cancelled_task(mac_scheduler):
+    from app.web.service import ScheduleService
+
+    service = ScheduleService(Mock())
+    assert api.set_mode("scheduled", run_time="08:00")["installed"]
+    assert not api.cancel()["installed"]
+    assert service.resync_scheduled("09:05:00") == []
+    assert not api.get_status()["installed"]
+    assert not api.ensure_default_mode()["installed"]
+    assert api.set_mode("scheduled", run_time="09:05")["installed"]
+
+
+def test_uninstall_survives_relaunch(mac_scheduler):
+    assert api.ensure_default_mode()["installed"]
+    api.uninstall()
+    assert not api.ensure_default_mode()["installed"]
+
+
+def test_saving_only_reschedules_changed_times(mac_scheduler):
+    from app.web.service import ScheduleService
+
+    service = ScheduleService(Mock())
+    api.set_mode("scheduled", run_time="08:00")
+    mac_scheduler._run.reset_mock()
+    assert not service.resync_scheduled("08:00:00")
+    assert all(call.args[0][1] == "print" for call in mac_scheduler._run.call_args_list)
+    assert not service.resync_scheduled("08:15:00")
+    assert api.get_status()["run_time"] == "08:15"
+
+
+def test_running_from_disk_image_preserves_existing_agent(mac_scheduler, tmp_path):
+    api.set_mode("scheduled", run_time="08:00")
+    launcher = core.Launcher("/Volumes/Test/Test.app/Contents/MacOS/Test", True, tmp_path)
+    with pytest.raises(RuntimeError, match="应用程序"):
+        api.set_mode("boot", launcher=launcher)
+    assert api.get_status()["installed"]
+    assert state.load_install()["mode"] == "scheduled"
+
+
+def test_failed_mode_change_keeps_proxy(mac_scheduler, tmp_path, monkeypatch):
+    from app.config import settings
+    from app.web.service import ScheduleService
+
+    monkeypatch.setattr(settings, "SETTINGS_FILE", tmp_path / "local.json")
+    settings.save_proxy({"enabled": True, "tunnel": "wss://example.invalid"})
+    old = settings.proxy_config()
+    monkeypatch.setattr(mac_scheduler, "available", lambda: (False, "test failure"))
+    service = ScheduleService(Mock())
+    with pytest.raises(RuntimeError, match="test failure"):
+        service.set_mode({"mode": "scheduled"})
+    assert settings.proxy_config() == old
+
+
+def test_renaming_replaces_previous_agent(mac_scheduler, tmp_path):
+    api.set_mode("scheduled", name="Before")
+    api.set_mode("scheduled", name="After")
+    assert [p.name for p in tmp_path.glob("*.plist")] == ["io.github.douyinsparkflow.After.plist"]
+    assert api.get_status()["installed"]
+
+
+def test_failed_switch_does_not_restore_cancelled_task(mac_scheduler, monkeypatch):
+    api.set_mode("scheduled")
+    api.cancel()
+    install = Mock(side_effect=RuntimeError("bootstrap failed"))
+    monkeypatch.setattr(mac_scheduler, "install", install)
+    with pytest.raises(RuntimeError, match="bootstrap failed"):
+        api.set_mode("boot")
+    install.assert_called_once()
+    assert not api.get_status()["installed"]
