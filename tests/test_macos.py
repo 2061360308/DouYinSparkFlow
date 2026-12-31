@@ -186,3 +186,23 @@ def test_failed_switch_does_not_restore_cancelled_task(mac_scheduler, monkeypatc
         api.set_mode("boot")
     install.assert_called_once()
     assert not api.get_status()["installed"]
+
+
+def test_pkg_metadata_rejects_relocation(tmp_path):
+    import xml.etree.ElementTree as ET
+
+    from tools.packaging.macos import build_pkg
+
+    dist = tmp_path / "Distribution"
+    dist.write_text('<installer-gui-script><options hostArchitectures="arm64"/></installer-gui-script>')
+    build_pkg.set_product(dist, "DouyinSparkFlow", "4.1.0")
+    xml = ET.parse(dist)
+    assert xml.find("options").get("hostArchitectures") == "arm64"
+    assert xml.find("product").get("version") == "4.1.0"
+    info = tmp_path / "app.pkg" / "PackageInfo"
+    info.parent.mkdir()
+    info.write_text('<pkg-info install-location="/Applications"><relocate><bundle/></relocate></pkg-info>')
+    with pytest.raises(ValueError, match="Applications"):
+        build_pkg.verify(tmp_path, "DouyinSparkFlow")
+    info.write_text('<pkg-info install-location="/Applications"><relocate/></pkg-info>')
+    build_pkg.verify(tmp_path, "DouyinSparkFlow")
