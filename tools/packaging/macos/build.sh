@@ -67,13 +67,45 @@ base="$name-macos-$arch"
 ditto -c -k --keepParent "$bundle" "$tmp/$base.zip"
 unzip -tq "$tmp/$base.zip"
 ditto "$bundle" "$tmp/volume/$name.app"
+# 安装器不能追踪下载目录、旧 DMG 或构建目录里的同 ID 副本。
+# 在创建 DMG 快捷方式前打包，安装根目录里只放应用本身。
+python - "$tmp" "$name" <<'PY'
+import platform, plistlib, sys
+from pathlib import Path
+
+work, name = Path(sys.argv[1]), sys.argv[2]
+component = {
+    "RootRelativeBundlePath": name + ".app",
+    "BundleIsRelocatable": False,
+    "BundleHasStrictIdentifier": True,
+    "BundleIsVersionChecked": True,
+    "BundleOverwriteAction": "upgrade",
+}
+(work / "components.plist").write_bytes(plistlib.dumps([component]))
+(work / "requirements.plist").write_bytes(plistlib.dumps({"arch": [platform.machine()]}))
+PY
+pkgbuild --root "$tmp/volume" --install-location /Applications \
+  --component-plist "$tmp/components.plist" --identifier io.github.douyinsparkflow.desktop \
+  --version "$version" "$tmp/$name.pkg"
+productbuild --synthesize --product "$tmp/requirements.plist" \
+  --package "$tmp/$name.pkg" "$tmp/Distribution"
+productbuild --distribution "$tmp/Distribution" --package-path "$tmp" "$tmp/$base.pkg"
+pkgutil --expand "$tmp/$base.pkg" "$tmp/expanded"
+test -s "$tmp/expanded/Distribution"
+python - "$tmp/expanded" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+info, = Path(sys.argv[1]).glob("*/PackageInfo")
+package = ET.parse(info).getroot()
+if package.get("install-location") != "/Applications" or package.findall("./relocate/bundle"):
+    raise SystemExit("PKG 必须固定安装到 /Applications")
+PY
 ln -s /Applications "$tmp/volume/Applications"
 hdiutil create -quiet -volname "$name $version" -srcfolder "$tmp/volume" \
   -format UDZO -fs HFS+ "$tmp/$base.dmg"
 hdiutil verify "$tmp/$base.dmg"
-productbuild --component "$bundle" /Applications "$tmp/$base.pkg"
-pkgutil --expand "$tmp/$base.pkg" "$tmp/expanded"
-test -s "$tmp/expanded/Distribution"
 (cd "$tmp" && shasum -a 256 "$base.zip" "$base.dmg" "$base.pkg" > "$base.sha256")
 for suffix in zip dmg pkg sha256; do
   mv "$tmp/$base.$suffix" dist/
