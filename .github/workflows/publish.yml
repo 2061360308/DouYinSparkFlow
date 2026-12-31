@@ -1,6 +1,7 @@
-name: Build release (Windows + Linux deb + Docker)
+name: Build release (Windows + macOS + Linux deb + Docker)
 
-# 统一发布流水线：同一次运行内产出三种平台发行物。
+# 统一发布流水线：同一次运行内产出四种平台发行物。
+#   - macOS Apple Silicon / Intel：DMG、PKG、应用 ZIP、校验文件和 Docker Desktop 套件。
 #   - Windows x64：PyInstaller onedir → DouyinSparkFlow-win-x64.zip
 #   - Linux amd64 / arm64：PyInstaller onedir → tools/packaging/linux/build-deb.sh 打成 .deb
 #   - Docker：amd64 / arm64 原生 runner 分别构建，合并为多架构 manifest list 推送 GHCR
@@ -93,7 +94,7 @@ jobs:
           path: app/web/dist
           if-no-files-found: error
 
-  # 只做两件事：算发布 tag + 把 Release 建好一次。之后三个构建 job 并行，
+  # 只做两件事：算发布 tag + 把 Release 建好一次。之后各平台构建 job 并行，
   # 各自用 gh release upload 往这个已存在的 Release 传自己的文件 —— 纯资产上传，
   # 不会像 action-gh-release 那样并发建 release / updateRelease 打架。
   release-meta:
@@ -129,6 +130,37 @@ jobs:
           else
             gh release create "$TAG" --title "$TAG" --generate-notes --target "$GITHUB_SHA"
           fi
+
+  build-macos:
+    needs: release-meta
+    if: ${{ needs.release-meta.outputs.should_build == 'true' }}
+    uses: ./.github/workflows/macos.yml
+    with:
+      version: ${{ needs.release-meta.outputs.version }}
+
+  publish-macos:
+    runs-on: ubuntu-latest
+    needs: [release-meta, build-macos]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: macos-*
+          path: dist
+          merge-multiple: true
+      - name: 核对双架构安装包并上传到 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release-meta.outputs.tag }}
+        run: |
+          cd dist
+          for arch in arm64 x64; do
+            sha256sum -c "DouyinSparkFlow-macos-$arch.sha256"
+          done
+          test -s DouyinSparkFlow-macos-docker.zip
+          gh release upload "$TAG" DouyinSparkFlow-macos-* --clobber
 
   build-windows:
     name: Build Windows (x64)

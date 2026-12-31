@@ -4,14 +4,14 @@ import unittest
 from urllib.parse import quote
 from pathlib import Path
 
-from app.paths import BUNDLE_DIR
+from app.paths import BUNDLE_DIR, browser_binary
 from core.chat_export import JS_HISTORY_SCROLL
 
 
 class ExportBrowserTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        binary = BUNDLE_DIR / 'cloakbrowser-windows-x64' / 'chrome.exe'
+        binary = browser_binary()
         cls.ui = BUNDLE_DIR / 'web' / 'dist' / 'index.html'
         if not binary.is_file() or not cls.ui.is_file():
             raise unittest.SkipTest('Requires bundled Chromium and built UI')

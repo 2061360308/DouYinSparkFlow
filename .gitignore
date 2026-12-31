@@ -1,4 +1,6 @@
 .venv/
+.venv-macos/
+DouyinSparkFlow.spec
 **/__pycache__/
 .vscode/
 chrome/
@@ -27,6 +29,8 @@ app/cloakbrowser-windows-x64.zip
 # Linux 版自带 Chromium（构建时现拉，体积大，不入库）
 app/cloakbrowser-linux-x64/
 app/cloakbrowser-linux-arm64/
+app/cloakbrowser-darwin-*/
+DouyinSparkFlow-macos-*.zip
 
 # Linux .deb 发布包（CI 现构建，不入库）
 *.deb
@@ -47,6 +51,7 @@ app/gost/
 # 界面窗口用的独立 Chromium profile（可能含站内登录态），不入库
 app/.ui-profile/
 app/web/dist/
+app/web/web-dist/
 
 # 前端工程依赖与构建缓存（产物由 CI 现构建，不入库）
 app/web/ui/node_modules/

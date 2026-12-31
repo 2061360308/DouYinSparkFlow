@@ -55,13 +55,16 @@ def get_status() -> dict:
         except Exception:
             installed = False
 
+    labels = dict(MODE_LABELS)
+    if backend.name == "macos-launchd":
+        labels[MODE_BOOT] = "登录补跑"
     days = state.history_days()
     today = date.today().isoformat()
     yesterday = (date.today() - timedelta(days=1)).isoformat()
 
     return {
         "mode": mode,
-        "mode_label": MODE_LABELS.get(mode, ""),
+        "mode_label": labels.get(mode, ""),
         "name": name,
         "backend": backend.name,
         "installed": installed,
@@ -69,7 +72,7 @@ def get_status() -> dict:
         "unavailable_reason": why,
         "run_time": str(install.get("run_time") or ""),
         "modes": list(MODES),
-        "mode_labels": dict(MODE_LABELS),
+        "mode_labels": labels,
         "run": {
             "today": days.get(today),
             "yesterday": days.get(yesterday),
@@ -80,6 +83,16 @@ def get_status() -> dict:
 def history() -> dict:
     """按天执行历史（供热力图）：{日期: {attempts, success, last_exit_code, last_at}}。"""
     return state.history_days()
+
+
+def _remove_registration(backend, name):
+    """launchd 卸载失败时保留登记状态，避免界面误报已停用。"""
+    try:
+        backend.uninstall(name=name)
+    except Exception:
+        if getattr(backend, "name", "") == "macos-launchd":
+            raise
+    core.remove_wrappers()
 
 
 def set_mode(
@@ -110,19 +123,9 @@ def set_mode(
     run_time = _normalize_time(run_time)
 
     # 卸载旧任务 + 清掉旧包装脚本
-    try:
-        backend.uninstall(name=name)
-    except Exception:
-        pass
-    core.remove_wrappers()
+    _remove_registration(backend, name)
 
-    if mode == MODE_SCHEDULED:
-        try:
-            backend.install(name=name, mode=mode, run_time=run_time, launcher=launcher)
-        except Exception:
-            _restore(previous, launcher, backend, name)
-            raise
-    elif mode == MODE_BOOT:
+    if mode in (MODE_SCHEDULED, MODE_BOOT):
         try:
             backend.install(name=name, mode=mode, run_time=run_time, launcher=launcher)
         except Exception:
@@ -158,11 +161,7 @@ def uninstall(*, name: str | None = None, backend=None) -> dict:
     """卸载系统任务（幂等），模式清空。"""
     backend = backend or get_backend()
     name = _task_name(name)
-    try:
-        backend.uninstall(name=name)
-    except Exception:
-        pass
-    core.remove_wrappers()
+    _remove_registration(backend, name)
     state.save_install({"mode": "", "name": name})
     return get_status()
 
@@ -174,11 +173,7 @@ def cancel(*, name: str | None = None, backend=None) -> dict:
     """
     backend = backend or get_backend()
     name = _task_name(name)
-    try:
-        backend.uninstall(name=name)
-    except Exception:
-        pass
-    core.remove_wrappers()
+    _remove_registration(backend, name)
     return get_status()
 
 

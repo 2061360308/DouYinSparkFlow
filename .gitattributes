@@ -6,10 +6,12 @@
 # 本地 `docker build` 会把 CR 一起 COPY 进镜像、容器直接起不来（CI 上是 LF，所以只
 # 在本地构建时才踩得到，很难发现）。
 *.sh text eol=lf
+*.command text eol=lf
 
 # Dockerfile / compose 一并按 LF 处理，避免本地构建时把 CR 带进构建逻辑。
 Dockerfile text eol=lf
 docker-compose.yml text eol=lf
+compose.macos.yml text eol=lf
 *.dockerignore text eol=lf
 
 # deb 打包脚本与维护脚本（postinst/prerm/postrm、无扩展名的启动器）必须 LF：

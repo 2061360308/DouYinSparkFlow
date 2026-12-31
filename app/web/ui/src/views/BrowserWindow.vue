@@ -38,6 +38,7 @@
       @mouseleave="onPointerUp"
       @wheel.prevent="onWheel"
       @keydown="onKeyDown"
+      @paste.prevent="onPaste"
       @click="focusScreen"
     >
       <img v-if="frameSrc" :src="frameSrc" class="bw-img" draggable="false" alt="browser" />
@@ -200,7 +201,19 @@ function onWheel(e) {
   sendInput([{ type: 'wheel', dx: e.deltaX || 0, dy: e.deltaY || 0 }])
 }
 
+function onPaste(e) {
+  const text = e.clipboardData?.getData('text/plain')
+  if (text) sendInput([{ type: 'text', text }])
+}
+
 function onKeyDown(e) {
+  if (e.key === 'Meta' || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v')) return
+  if (e.metaKey && e.key.toLowerCase() === 'a') {
+    e.preventDefault()
+    sendInput([{ type: 'key', key: 'ControlOrMeta+a', action: 'press' }])
+    return
+  }
+  if (e.metaKey) return
   if (e.key === 'F5' || (e.ctrlKey && e.key.toLowerCase() === 'r')) return
   if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
     sendInput([{ type: 'text', text: e.key }])

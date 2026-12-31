@@ -66,7 +66,9 @@ def _data_dir() -> Path:
     """
     override = os.environ.get("APP_DATA_DIR", "").strip()
     if override:
-        return Path(override).expanduser()
+        return Path(override).expanduser().absolute()
+    if FROZEN and sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "DouyinSparkFlow"
     return bundle_dir()
 
 
@@ -119,7 +121,7 @@ def _browser_dir_name() -> str:
     if sys.platform == "darwin":
         return (
             "cloakbrowser-darwin-arm64"
-            if machine == "arm64"
+            if machine in ("arm64", "aarch64")
             else "cloakbrowser-darwin-x64"
         )
     return (
@@ -130,7 +132,10 @@ def _browser_dir_name() -> str:
 
 
 BROWSER_DIR_NAME = _browser_dir_name()
-BROWSER_EXE_NAMES = ("chrome.exe", "chrome")
+BROWSER_EXE_NAMES = (
+    ("Chromium.app/Contents/MacOS/Chromium", "chrome")
+    if sys.platform == "darwin" else ("chrome.exe", "chrome")
+)
 
 
 def browser_dir() -> Path:
@@ -143,6 +148,8 @@ def browser_dir() -> Path:
         BUNDLE_DIR / BROWSER_DIR_NAME,
         APP_DIR / BROWSER_DIR_NAME,
     ]
+    if FROZEN and sys.platform == "darwin":
+        candidates.insert(0, BUNDLE_DIR.parent / "Helpers")
     for candidate in candidates:
         if util.find_binary(BROWSER_EXE_NAMES, [candidate]):
             return candidate
@@ -151,6 +158,10 @@ def browser_dir() -> Path:
 
 def browser_binary() -> Path:
     """自带的 Chromium 可执行文件路径。"""
+    if sys.platform == "darwin":
+        explicit = os.getenv("CLOAKBROWSER_BINARY_PATH", "").strip()
+        if explicit:
+            return Path(explicit).expanduser()
     directory = browser_dir()
     found = util.find_binary(BROWSER_EXE_NAMES, [directory])
     return found if found else directory / BROWSER_EXE_NAMES[0]
@@ -160,7 +171,7 @@ def browser_binary() -> Path:
 # gost（抓取时接云函数隧道用）
 # ---------------------------------------------------------------------------
 # Windows 下载包解出来是 gost.exe；源码跑在 Linux/macOS 上时是 gost
-GOST_EXE_NAMES = ("gost.exe", "gost")
+GOST_EXE_NAMES = ("gost",) if sys.platform == "darwin" else ("gost.exe", "gost")
 
 # 找不到 gost 时给用户的下载页
 GOST_RELEASES_URL = "https://github.com/go-gost/gost/releases"
@@ -206,5 +217,11 @@ def gost_binary(explicit: str = "") -> Path:
     found = gost_candidates()
     if found:
         return found[0]
+    if sys.platform == "darwin":
+        import shutil
+
+        binary = shutil.which("gost", path=os.getenv("PATH", "") + ":/opt/homebrew/bin:/usr/local/bin")
+        if binary:
+            return Path(binary)
     default_name = "gost.exe" if sys.platform == "win32" else "gost"
     return APP_DIR / "gost" / default_name

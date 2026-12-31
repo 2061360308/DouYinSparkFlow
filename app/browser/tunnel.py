@@ -189,8 +189,8 @@ class GostTunnel:
         if not Path(self.gost_path).is_file():
             raise RuntimeError(
                 f"找不到 gost 可执行文件：{self.gost_path}\n"
-                f"请到 {paths.GOST_RELEASES_URL} 下载 windows_amd64 包，"
-                "解压出 gost.exe 放到程序目录（或在界面上填「gost 程序路径」）。"
+                f"请到 {paths.GOST_RELEASES_URL} 下载对应系统和处理器架构的包，"
+                "将可执行文件放到程序目录（或在界面上填「gost 程序路径」）。"
             )
 
         last_error = ""

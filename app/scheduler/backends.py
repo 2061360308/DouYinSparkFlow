@@ -2,6 +2,7 @@
 
 - Windows：定时用 schtasks（动作是隐藏 VBS），开机用「启动」文件夹里的 VBS（免管理员）。
 - Linux：用户级 crontab（`M H * * *` / `@reboot`），免 root。
+- macOS：用户级 LaunchAgent，支持每日定时与登录补跑。
 - Noop：测试 / 干跑用，不碰系统。
 
 测试可用环境变量 SCHEDULER_BACKEND=noop，或直接构造实例。
@@ -10,9 +11,13 @@
 from __future__ import annotations
 
 import os
+import plistlib
+import re
 import shlex
 import shutil
 import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
 from app import paths
@@ -142,8 +147,94 @@ class WindowsBackend(Backend):
 
 
 # ---------------------------------------------------------------------------
-# Linux
+# macOS
 # ---------------------------------------------------------------------------
+class MacOSBackend(Backend):
+    """用户级 LaunchAgent。登录补跑只在下次登录加载，切换模式不会立即发消息。"""
+
+    name = "macos-launchd"
+
+    def __init__(self, runner=None, *, directory=None, uid=None):
+        self._run = runner or _default_run
+        self.directory = directory or Path.home() / "Library" / "LaunchAgents"
+        if uid is None:
+            uid = os.getuid() if hasattr(os, "getuid") else -1
+        self.domain = f"gui/{uid}"
+
+    def available(self):
+        if sys.platform != "darwin" or not Path("/bin/launchctl").is_file():
+            return False, "需要 macOS 和 launchctl"
+        result = self._run(["/bin/launchctl", "print", self.domain])
+        return (True, "") if not result.returncode else (False, "请先登录 Mac 图形桌面")
+
+    def _job(self, name):
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", name):
+            raise ValueError("任务名仅支持英文、数字、点、下划线和短横线")
+        label = "io.github.douyinsparkflow." + name
+        return label, self.directory / (label + ".plist")
+
+    def _loaded(self, label):
+        result = self._run(["/bin/launchctl", "print", self.domain + "/" + label])
+        return result.returncode == 0
+
+    def install(self, *, name, mode, run_time, launcher):
+        label, path = self._job(name)
+        if "/AppTranslocation/" in launcher.exe or launcher.exe.startswith("/Volumes/"):
+            raise RuntimeError("请先将应用移到「应用程序」再注册定时任务")
+        args = launcher.scheduler_argv("run-if-due")
+        job = {"Label": label, "ProgramArguments": args,
+               "WorkingDirectory": str(launcher.root.absolute())}
+        if mode == "scheduled":
+            hour, minute = map(int, run_time.split(":"))
+            if not (0 <= hour < 24 and 0 <= minute < 60):
+                raise ValueError("定时时间必须在 00:00 至 23:59 之间")
+            job["StartCalendarInterval"] = {"Hour": hour, "Minute": minute}
+            args.append("--force")
+        elif mode == "boot":
+            job["RunAtLoad"] = True
+        else:
+            raise ValueError(f"macOS 不支持的调度模式：{mode}")
+        core.ensure_dirs()
+        env = {"APP_DATA_DIR": str(paths.APP_DIR.absolute())}
+        if os.getenv("CLOAKBROWSER_BINARY_PATH"):
+            env["CLOAKBROWSER_BINARY_PATH"] = os.environ["CLOAKBROWSER_BINARY_PATH"]
+        job.update(EnvironmentVariables=env, StandardOutPath=str(paths.SCHEDULER_LOG.absolute()),
+                   StandardErrorPath=str(paths.SCHEDULER_LOG.absolute()))
+        self.directory.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=self.directory, delete=False) as tmp:
+            staging = Path(tmp.name)
+        try:
+            staging.write_bytes(plistlib.dumps(job))
+            staging.replace(path)
+        finally:
+            staging.unlink(missing_ok=True)
+        if mode == "scheduled":
+            result = self._run(["/bin/launchctl", "bootstrap", self.domain, str(path)])
+            if result.returncode:
+                path.unlink(missing_ok=True)
+                raise RuntimeError(f"launchctl 注册失败：{result.stderr.strip()}")
+
+    def uninstall(self, *, name):
+        label, path = self._job(name)
+        loaded = self._loaded(label)
+        if loaded:
+            result = self._run(["/bin/launchctl", "bootout", self.domain + "/" + label])
+            if result.returncode and self._loaded(label):
+                raise RuntimeError(f"launchctl 卸载失败：{result.stderr.strip()}")
+        existed = path.exists()
+        path.unlink(missing_ok=True)
+        return loaded or existed
+
+    def status(self, *, name, mode=""):
+        label, path = self._job(name)
+        if not path.is_file():
+            return {"installed": False, "detail": ""}
+        job = plistlib.loads(path.read_bytes())
+        pending = mode == "boot" and job.get("RunAtLoad") is True
+        return {"installed": job.get("Label") == label and (pending or self._loaded(label)),
+                "detail": str(path)}
+
+
 class LinuxBackend(Backend):
     """用户级 crontab：scheduled = `M H * * *`，boot = `@reboot`。
 
@@ -268,6 +359,8 @@ def get_backend() -> Backend:
         return NoopBackend()
     if forced == "windows":
         return WindowsBackend()
+    if forced in ("macos", "darwin") or (not forced and sys.platform == "darwin"):
+        return MacOSBackend()
     if forced == "linux":
         return LinuxBackend()
     if os.name == "nt":

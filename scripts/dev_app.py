@@ -68,6 +68,17 @@ def main() -> int:
             raise SystemExit(f"缺少前端产物：{DIST_INDEX}（去掉 --no-build 重新构建）")
         print("[dev-app] 注意：桌面构建会覆盖 app/web/dist；Web 控制台调试请用 dev_web.py")
 
+    if sys.platform == "darwin" and not env.get("CLOAKBROWSER_BINARY_PATH"):
+        sys.path.insert(0, str(ROOT))
+        from app.paths import browser_binary
+
+        binary = browser_binary()
+        if not binary.is_file():
+            from cloakbrowser import ensure_binary
+
+            binary = ensure_binary()
+        env["CLOAKBROWSER_BINARY_PATH"] = str(binary)
+
     print("[dev-app] 启动 python main.py app …")
     return subprocess.run(
         [sys.executable, str(ROOT / "main.py"), "app"], cwd=ROOT, env=env
