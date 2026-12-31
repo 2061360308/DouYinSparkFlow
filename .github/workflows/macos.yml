@@ -1,5 +1,9 @@
 name: Build and verify Mac packages
 on:
+  # 独立版本文件合入 main 后才发布。普通 PR 只检查，通用发布流程自行上传。
+  push:
+    branches: [main]
+    paths: ['tools/packaging/macos/VERSION']
   pull_request:
     branches: [main]
     paths:
@@ -117,7 +121,10 @@ jobs:
           docker compose --profile tunnel ps --status running --services | grep -Fx gost
 
   publish-mac-only:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish
+    if: >-
+      github.ref == 'refs/heads/main' && !inputs.version &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish))
+    concurrency: macos-release
     needs: [native, docker-smoke]
     runs-on: ubuntu-latest
     permissions:
