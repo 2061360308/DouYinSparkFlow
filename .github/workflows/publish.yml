@@ -134,7 +134,7 @@ jobs:
   build-macos:
     needs: release-meta
     if: ${{ needs.release-meta.outputs.should_build == 'true' }}
-    uses: ./.github/workflows/macos.yml
+    uses: ./.github/workflows/macos-build.yml
     with:
       version: ${{ needs.release-meta.outputs.version }}
 
