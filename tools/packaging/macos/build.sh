@@ -67,13 +67,12 @@ base="$name-macos-$arch"
 ditto -c -k --keepParent "$bundle" "$tmp/$base.zip"
 unzip -tq "$tmp/$base.zip"
 ditto "$bundle" "$tmp/volume/$name.app"
+# 在添加 DMG 快捷方式前打包，安装根目录里只放应用本身。
+python tools/packaging/macos/build_pkg.py "$tmp" "$name" "$version" "$tmp/$base.pkg"
 ln -s /Applications "$tmp/volume/Applications"
 hdiutil create -quiet -volname "$name $version" -srcfolder "$tmp/volume" \
   -format UDZO -fs HFS+ "$tmp/$base.dmg"
 hdiutil verify "$tmp/$base.dmg"
-productbuild --component "$bundle" /Applications "$tmp/$base.pkg"
-pkgutil --expand "$tmp/$base.pkg" "$tmp/expanded"
-test -s "$tmp/expanded/Distribution"
 (cd "$tmp" && shasum -a 256 "$base.zip" "$base.dmg" "$base.pkg" > "$base.sha256")
 for suffix in zip dmg pkg sha256; do
   mv "$tmp/$base.$suffix" dist/

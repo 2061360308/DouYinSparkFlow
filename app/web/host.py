@@ -4,7 +4,7 @@
   1. 解析界面地址（APP_UI_URL 优先，否则构建产物 file://…/web/dist/index.html）
   2. 用 playwright.launch_persistent_context（有头、独立 user_data_dir），
      传 --app=<url> 让窗口没有标签栏/地址栏 —— 长成一个「应用」
-  3. context.expose_function("$py", bridge.call)：Python 方法注册进页面
+  3. page.expose_binding("$py", ...)：仅向主界面提供 Python 方法
   4. 主循环：把 bridge 队列里的事件用 page.evaluate 推给页面；窗口关闭即退出
 
 窗口尺寸/位置/最大化与最小尺寸钳制见 window.py。
@@ -48,6 +48,33 @@ def resolve_ui_url() -> str:
         f"找不到网页界面构建产物 {nearest}。"
         "请在 app/web/ui 里执行 npm run build（或设 APP_UI_URL 指向 dev server）。"
     )
+
+
+def _bind_ui(page, bridge, url):
+    """只允许本地界面调用桌面端接口，嵌入的文档和新窗口没有访问权。"""
+    def trusted():
+        return page.url.split("#", 1)[0].rstrip("/") == url.split("#", 1)[0].rstrip("/")
+
+    def dispatch(source, method, payload=None):
+        if source["frame"] is not page.main_frame or not trusted():
+            return {"error": "仅允许主界面调用桌面接口"}
+        return bridge.call(method, payload)
+
+    page.expose_binding("$py", dispatch)
+    return trusted
+
+
+def _check_desktop(page):
+    """确认首屏拿到了实际配置，且能进入账户页。自测不触发真实登录。"""
+    page.locator(".summary-page .status-card").wait_for(timeout=15000)
+    if not page.evaluate("async () => (await window.$py('ping', null)).pong"):
+        raise RuntimeError("桌面接口自测失败")
+    accounts = page.locator("button.nav-item", has_text="账户配置")
+    if not accounts.first.is_visible():
+        page.locator(".app-header .icon-btn").click(timeout=5000)
+    accounts.filter(visible=True).first.click(timeout=10000)
+    page.locator(".accounts-page .add-btn:enabled").wait_for(timeout=10000)
+    print("desktop self-test passed", file=sys.stderr, flush=True)
 
 
 def run() -> int:
@@ -114,7 +141,7 @@ def run() -> int:
 
         # 桥必须等页面加载完再暴露：先导航后暴露的绑定才是真函数
         # （先暴露后导航时 window.$py 会是个坏桩，调用即报错）
-        context.expose_function("$py", bridge.call)
+        trusted = _bind_ui(page, bridge, url)
 
         # CDP 会话用于读写窗口尺寸（Chromium 没有最小尺寸开关，只能兜底钳制）
         cdp = None
@@ -125,15 +152,19 @@ def run() -> int:
             print(f"CDP 会话创建失败（窗口记忆不可用）：{type(exc).__name__}: {exc}", file=sys.stderr)
 
         print(f"app 已启动：{url}", file=sys.stderr)
-        selftest = float(os.getenv("APP_SELFTEST_SECONDS", "0") or 0)
+        selftest = selftest_env
         started = time.monotonic()
         loop_count = 0
         window_state_cache = None
         try:
+            if selftest > 0:
+                _check_desktop(page)
             while True:
                 # 先处理浏览器会话（登录/拉会话）转发来的事件，再统一推给页面
                 ops.pump()
                 for event, data in bridge.drain():
+                    if not trusted():
+                        continue
                     expression = (
                         "window.__pyOn && "
                         f"window.__pyOn({json.dumps(event, ensure_ascii=False)}, "

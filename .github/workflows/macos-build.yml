@@ -34,13 +34,22 @@ jobs:
           if ! brew list --versions openssl@3 >/dev/null; then brew install openssl@3; fi
           if ! command -v cargo >/dev/null; then brew install rust; fi
       - run: bash tools/packaging/macos/install-deps.sh pytest
-      - run: python -m pytest -q tests/test_macos.py tests/test_scheduler.py tests/test_release_tag.py
+      - run: python -m pytest -q tests/test_macos.py tests/test_scheduler.py tests/test_release_tag.py tests/test_web_bridge.py
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - run: node --test tests/ui/autosave.test.mjs
       - run: bash tools/packaging/macos/build.sh
         env:
           SPARK_VERSION: ${{ inputs.version }}
+      - name: Install PKG, copy from DMG and extract ZIP on a fresh Mac
+        run: python tools/packaging/macos/verify_install.py
+      - name: Check desktop configuration with the bundled browser
+        run: |
+          export APP_DATA_DIR="$RUNNER_TEMP/desktop-test"
+          export CLOAKBROWSER_BINARY_PATH="$PWD/dist/DouyinSparkFlow.app/Contents/Helpers/Chromium.app/Contents/MacOS/Chromium"
+          test -x "$CLOAKBROWSER_BINARY_PATH"
+          python -m pytest -q tests/test_web_host_integration.py
       - uses: actions/upload-artifact@v4
         with:
           name: macos-${{ matrix.arch }}

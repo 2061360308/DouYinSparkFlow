@@ -315,20 +315,25 @@ class ScheduleService:
         if mode not in api.MODES:
             raise AppError(f"未知模式：{mode!r}")
 
+        previous = settings.proxy_config()
         if mode == api.MODE_CONFIG:
-            proxy = payload.get("proxy") or settings.proxy_config()
+            proxy = payload.get("proxy") or previous
             ok, why = settings.proxy_ready(proxy)
             if not ok:
                 raise AppError("「生成配置」模式需要可用的隧道：" + why)
-            settings.save_proxy(proxy)
-            status = api.set_mode(api.MODE_CONFIG)
+            run_time = None
         else:
-            # 本机执行：抓 Cookie 与跑任务同一出口，不需要隧道
-            proxy = settings.proxy_config()
-            if proxy.get("enabled"):
-                proxy["enabled"] = False
-                settings.save_proxy(proxy)
-            status = api.set_mode(mode, run_time=self._config.config.run_time)
+            proxy = {**previous, "enabled": False}
+            run_time = self._config.config.run_time
+
+        if proxy != previous:
+            settings.save_proxy(proxy)
+        try:
+            status = api.set_mode(mode, run_time=run_time)
+        except Exception:
+            if proxy != previous:
+                settings.save_proxy(previous)
+            raise
 
         return {"ok": True, "schedule": status, "proxy": settings.proxy_config()}
 
@@ -345,7 +350,10 @@ class ScheduleService:
             from app.scheduler import api
 
             status = api.get_status()
-            if status.get("mode") == api.MODE_SCHEDULED and status.get("backend") != "noop":
+            if (status.get("mode") == api.MODE_SCHEDULED
+                    and status.get("installed")
+                    and status.get("backend") != "noop"
+                    and status.get("run_time") != api.normalize_time(run_time)):
                 api.set_mode(api.MODE_SCHEDULED, run_time=run_time)
         except Exception as exc:
             notes.append(f"定时任务更新失败：{type(exc).__name__}: {exc}")
